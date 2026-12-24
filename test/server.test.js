@@ -198,8 +198,11 @@ test('неизвестный человек: ручной отзыв, личны
   assert.equal(Object.keys(w.props).filter((k) => k.startsWith('manual_')).length, 0);
   const list = () => w.call({ action: 'listNew', yura_key: w.props.YURA_KEY }).reviews;
   assert.equal(list().length, 0);
-  const head = w.sheet[0]; w.sheet[1][head.indexOf('booking_id')] = 77; w.sheet[1][head.indexOf('status')] = 'new';
-  w.tg = []; w.gs.retryCards();
+  const head = w.sheet[0], col = (n) => head.indexOf(n), unknown = w.sheet[1][col('status')];
+  w.tg = []; w.sheet[1][col('status')] = 'new'; w.gs.retryCards();        // статус без booking_id ничего не отпускает
+  assert.equal(w.tg.length, 0); assert.equal(list().length, 0);
+  w.sheet[1][col('status')] = unknown; w.sheet[1][col('booking_id')] = 77; w.gs.retryCards();
+  assert.equal(w.rows()[0].status, 'new');
   assert.deepEqual(w.tg.map((t) => [t.method, t.chat_id]), [['sendPhoto', '-100'], ['sendMessage', '-100']]);
   assert.ok(!/Клиент:/.test(w.tg[1].text)); assert.equal(list()[0].booking_id, 77); assert.equal(list()[0].files.length, 1);
 });

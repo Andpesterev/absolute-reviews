@@ -29,7 +29,7 @@ const POST_MAX_ATTEMPTS = 12;
 const NOTE_LIFETIME_MS = 3 * 86400000;  // сколько пытаемся доставить личное сообщение
 const MANUAL_MAX_OPEN = 30;             // неразобранных ручных отзывов от одного человека
 
-// Отзыв, заполненный вручную, ждёт проверки. Когда в таблице поставят статус new, он уйдёт в группу и Юре.
+// Отзыв, заполненный вручную, ждёт проверки. Когда в таблице заполнят booking_id, он уйдёт в группу и Юре.
 const STATUS_UNKNOWN_REP = 'не опознан';
 const STATUS_UNKNOWN_BOOKING = 'бронь не из списка';
 
@@ -323,6 +323,9 @@ function manualBooking_(manual, mine, rows, user) {
 }
 
 function isManual_(row) { return row.status === STATUS_UNKNOWN_REP || row.status === STATUS_UNKNOWN_BOOKING; }
+function hasBookingId_(row) { return String(row.booking_id).trim() !== ''; }
+/** Без booking_id отзыв не уходит ни в группу, ни Юре, какой бы ни был статус. */
+function isReady_(row) { return !!row.review_id && row.status === 'new' && hasBookingId_(row); }
 function sameNumber_(a, b) {
   const norm = function (v) { return String(v).toLowerCase().replace(/[\s#№]/g, ''); };
   return norm(a) === norm(b);
@@ -365,12 +368,18 @@ function postCard_(req, user) {
 /** Триггер раз в 10 минут: досылает карточки, которые не ушли сразу. */
 function retryCards() {
   const started = Date.now();
-  readRows_().filter(function (r) { return r.review_id && !r.group_message_id && r.status === 'new'; }).forEach(function (r) {
+  releaseChecked_();
+  readRows_().filter(function (r) { return !r.group_message_id && isReady_(r); }).forEach(function (r) {
     if (Date.now() - started < 60000) {
       try { publishRow_(r.review_id); } catch (err) { console.error(r.review_id + ': ' + err); }
     }
   });
   if (Date.now() - started < 60000) deliverManual_('manual_');
+}
+
+/** booking_id заполнили руками: значит, бронь проверена, дальше отзыв идёт обычным путём. */
+function releaseChecked_() {
+  readRows_().filter(function (r) { return isManual_(r) && hasBookingId_(r); }).forEach(function (r) { setCell_(r.review_id, 'status', 'new'); });
 }
 
 function publishRow_(reviewId) {
@@ -587,7 +596,7 @@ function manualCard_(row, state) {
     'Telegram ID: <code>' + id + '</code>',
     consentLine_(row),
     '<blockquote>' + html_(cardText_(row)) + '</blockquote>',
-    'В таблице: ' + row.review_id + ', статус «' + html_(row.status) + '». Заполните booking_id и поставьте статус new, тогда отзыв уйдёт в группу и в базу.'
+    'В таблице: ' + row.review_id + ', статус «' + html_(row.status) + '». Впишите в таблице booking_id, и в течение 10 минут отзыв уйдёт в группу и в базу.'
   ].join('\n');
 }
 
@@ -700,7 +709,7 @@ function remember_(property, id, name) {
 
 function listNew_() {
   return {
-    reviews: readRows_().filter(function (r) { return r.status === 'new'; }).map(function (r) {
+    reviews: readRows_().filter(isReady_).map(function (r) {
       const videos = split_(r.video_files);
       const names = split_(r.photo_files).concat(videos);
       const number = function (n) { return Number(/_(\d+)\.[^.]*$/.exec(n)[1]); };
