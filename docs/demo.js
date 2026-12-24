@@ -2,9 +2,9 @@
 window.demoApi = (function () {
   const day = (n) => new Date(Date.now() + n * 864e5).toISOString().slice(0, 10);
   const bookings = [
-    { booking_id: 90001, booking_number: 'TEST-10482', client_full_name: 'Тестов Игорь Петрович', destination: 'Хургада', hotel: 'Sunrise Resort', date_from: day(-12), date_to: day(-5), has_review: false },
-    { booking_id: 90002, booking_number: 'TEST-10471', client_full_name: 'Примерова Анна Сергеевна', destination: 'Анталья', hotel: 'Rixos Premium', date_from: day(-6), date_to: day(1), has_review: false },
-    { booking_id: 90003, booking_number: 'TEST-10455', client_full_name: 'Образцов Дмитрий Андреевич', destination: 'Мальдивы', hotel: '', date_from: day(-14), date_to: day(-4), has_review: true }
+    { book_id: 90001, client_full_name: 'Тестов Игорь Петрович', destination: 'Хургада', hotel: 'Sunrise Resort', date_from: day(-12), date_to: day(-5), has_review: false },
+    { book_id: 90002, client_full_name: 'Примерова Анна Сергеевна', destination: 'Анталья', hotel: 'Rixos Premium', date_from: day(-6), date_to: day(1), has_review: false },
+    { book_id: 90003, client_full_name: 'Образцов Дмитрий Андреевич', destination: 'Мальдивы', hotel: '', date_from: day(-14), date_to: day(-4), has_review: true }
   ];
   const uploads = {};
   let n = 1000;
@@ -20,8 +20,10 @@ window.demoApi = (function () {
       }
       case 'saveReview':
         if (req.manual) return { ok: true, review_id: 'R-' + ++n, manual: true };
-        bookings.find((b) => b.booking_id === req.booking_id).has_review = true;
+        bookings.find((b) => b.book_id === req.book_id).has_review = true;
         return { ok: true, review_id: 'R-' + ++n };
+      case 'getManual': return { ok: true, review_id: req.review_id, open: true, book_id: '', manual_number: '1111', rep_name: 'Мария Тестова', created_at: '2026-12-24 16:55', publish_consent: true, text: 'Отличная поездка, спасибо!', files: 1 };
+      case 'setBookId': return { ok: true, already: false, book_id: req.book_id };
       default: return { ok: true };
     }
   };

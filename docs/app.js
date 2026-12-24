@@ -41,7 +41,7 @@
   // ─── Экраны ───
 
   function show(id) {
-    ['notice', 'form', 'done'].forEach((s) => { $(s).hidden = s !== id; });
+    ['notice', 'form', 'done', 'check'].forEach((s) => { $(s).hidden = s !== id; });
     window.scrollTo(0, 0);
   }
 
@@ -52,6 +52,7 @@
       $('noticeText').textContent = 'Откройте форму из Telegram: кнопка «Добавить отзыв» в группе «Absolute Отзывы».';
       return;
     }
+    if (checkId) return loadCheck();
     $('noticeText').textContent = 'Загружаю ваши брони…';
     try {
       const r = await api('getMyBookings');
@@ -101,18 +102,18 @@
     }
     if (sel) {
       $('pName').textContent = sel.client_full_name;
-      $('pNumber').textContent = 'Бронь #' + sel.booking_number + ' · ' + dates(sel);
+      $('pNumber').textContent = 'Бронь #' + sel.book_id + ' · ' + dates(sel);
       $('pPlace').textContent = place(sel);
       return;
     }
     const norm = (s) => s.toLowerCase().replace(/ё/g, 'е');
     const q = norm($('q').value.trim());
-    const found = bookings.filter((b) => norm(b.booking_number + ' ' + b.client_full_name).includes(q));
+    const found = bookings.filter((b) => norm(b.book_id + ' ' + b.client_full_name).includes(q));
     $('list').replaceChildren(...found.map((b) => {
       const item = el('button', 'item');
       item.type = 'button';
       item.disabled = b.has_review;
-      item.append(el('b', '', b.client_full_name), el('span', '', '#' + b.booking_number + ' · ' + place(b) + ' · ' + dates(b)));
+      item.append(el('b', '', b.client_full_name), el('span', '', '#' + b.book_id + ' · ' + place(b) + ' · ' + dates(b)));
       if (b.has_review) item.append(el('span', 'has', 'Отзыв уже есть'));
       item.onclick = () => { sel = b; touched(); renderBooking(); $('change').focus({ preventScroll: true }); };
       return item;
@@ -334,7 +335,7 @@
     let r;
     try {
       r = await again(() => api('saveReview', {
-        ...(manual ? { manual: { rep_name: $('mName').value.trim(), booking_number: $('mNumber').value.trim() } } : { booking_id: sel.booking_id }),
+        ...(manual ? { manual: { rep_name: $('mName').value.trim(), number: $('mNumber').value.trim() } } : { book_id: sel.book_id }),
         publish_consent: consent, text: $('text').value.trim(),
         media_ids: files.filter((f) => f.status !== 'large').map((f) => f.mediaId),
         large_files: largeFiles().map((f) => ({ name: f.file.name, size: f.file.size })), client_request_id: requestId
@@ -350,7 +351,7 @@
     api('postCard', { review_id: r.review_id }).catch(() => {});
     if (tg && tg.disableClosingConfirmation) tg.disableClosingConfirmation();
     if (tg && tg.HapticFeedback) { try { tg.HapticFeedback.notificationOccurred('success'); } catch (_) {} }
-    const number = manual ? $('mNumber').value.trim().replace(/^[#№]\s*/, '') : sel.booking_number;
+    const number = manual ? $('mNumber').value.trim().replace(/^[#№]\s*/, '') : sel.book_id;
     $('doneText').textContent = 'Номер записи ' + r.review_id + ', бронь #' + number + (manual ? '. ' : ' (' + sel.client_full_name + '). ')
       + (r.manual ? 'Мы проверим бронь вручную, после этого карточка появится в группе.' : files.length > largeFiles().length ? 'Карточка с фото и видео появится в группе через минуту-другую.' : 'Карточка сейчас появится в группе.');
     $('todo').hidden = !largeFiles().length;
@@ -368,7 +369,58 @@
     load();
   }
 
+  // ─── Проверка ручного отзыва: открывается кнопкой из личной карточки бота ───
+
+  const startParam = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || new URLSearchParams(location.search).get(demo ? 'check' : 'tgWebAppStartParam') || '';
+  const checkId = /^R-\d+$/.test(startParam) ? startParam : '';
+
+  async function loadCheck() {
+    $('noticeText').textContent = 'Загружаю отзыв…';
+    try {
+      const r = await api('getManual', { review_id: checkId });
+      if (!r.open) { checked('Этот отзыв уже разобран', 'book_id: ' + r.book_id); return; }
+      $('cTitle').textContent = 'Отзыв ' + r.review_id;
+      $('cNumber').textContent = r.manual_number;
+      $('cName').textContent = r.rep_name + ' · ' + r.created_at;
+      $('cInfo').textContent = (r.publish_consent ? 'Публикация разрешена' : 'Публикация не разрешена') + (r.files ? ' · файлов: ' + r.files : '');
+      $('cText').textContent = r.text;
+      show('check');
+      $('cId').focus();
+    } catch (e) {
+      $('noticeText').textContent = e.message;
+      $('retry').hidden = !e.network;
+    }
+  }
+
+  async function saveCheck(ev) {
+    ev.preventDefault();
+    const value = $('cId').value.trim();
+    $('cErr').textContent = value ? '' : 'Введите book_id';
+    if (!value) return;
+    $('cSave').disabled = $('cId').disabled = true;
+    $('cSave').textContent = 'Сохраняю…';
+    try {
+      const r = await again(() => api('setBookId', { review_id: checkId, book_id: value }));
+      if (!r.already) api('postCard', { review_id: checkId }).catch(() => {});   // не дойдёт сейчас, дошлёт триггер
+      checked(r.already ? 'Этот отзыв уже разобран' : 'Готово', 'book_id: ' + r.book_id + '. ' + (r.already ? '' : 'Отзыв уходит в группу и в базу, личные сообщения о нём удалены.'));
+    } catch (e) {
+      $('cErr').textContent = e.message;
+    } finally {
+      $('cSave').disabled = $('cId').disabled = false;
+      $('cSave').textContent = 'Сохранить';
+    }
+  }
+
+  function checked(title, text) {
+    document.querySelector('#done h2').textContent = title;
+    $('doneText').textContent = text;
+    $('again').hidden = true;
+    show('done');
+  }
+
   // ─── Запуск ───
+
+  $('check').onsubmit = saveCheck;
 
   $('q').oninput = renderBooking;
   ['q', 'mName', 'mNumber'].forEach((id) => { $(id).onkeydown = (e) => { if (e.key === 'Enter') e.preventDefault(); }; });

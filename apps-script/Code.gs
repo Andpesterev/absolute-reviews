@@ -29,13 +29,13 @@ const POST_MAX_ATTEMPTS = 12;
 const NOTE_LIFETIME_MS = 3 * 86400000;  // сколько пытаемся доставить личное сообщение
 const MANUAL_MAX_OPEN = 30;             // неразобранных ручных отзывов от одного человека
 
-// Отзыв, заполненный вручную, ждёт проверки. Когда в таблице заполнят booking_id, он уйдёт в группу и Юре.
+// Отзыв, заполненный вручную, ждёт проверки. Когда в таблице заполнят book_id, он уйдёт в группу и Юре.
 const STATUS_UNKNOWN_REP = 'не опознан';
 const STATUS_UNKNOWN_BOOKING = 'бронь не из списка';
 
 const SHEET_NAME = 'Reviews';
 const COLUMNS = [
-  'review_id', 'created_at', 'booking_id', 'booking_number', 'client_full_name', 'destination',
+  'review_id', 'created_at', 'book_id', 'manual_number', 'client_full_name', 'destination',
   'rep_name', 'rep_telegram_id', 'publish_consent', 'text', 'photo_files', 'video_files',
   'group_message_id', 'status', 'imported_at', 'client_request_id', 'file_ids', 'hotel', 'dates',
   'large_files', 'large_files_messages'
@@ -45,7 +45,8 @@ const COLUMNS = [
 
 const FORM_ACTIONS = {
   getMyBookings: getMyBookings_, startUpload: startUpload_, uploadChunk: uploadChunk_,
-  saveReview: saveReview_, postCard: postCard_
+  saveReview: saveReview_, postCard: postCard_,
+  getManual: getManual_, setBookId: setBookId_
 };
 const YURA_ACTIONS = { listNew: listNew_, getFile: getFile_, markImported: markImported_ };
 
@@ -117,17 +118,23 @@ function getMyBookings_(req, user) {
     accepts_manual: true,  // и отзывы на бронь, которой нет в списке
     bookings: mine.map(function (b) {
       return {
-        booking_id: b.booking_id, booking_number: b.booking_number, client_full_name: b.client_full_name,
+        book_id: b.book_id, client_full_name: b.client_full_name,
         destination: b.destination, hotel: b.hotel || '', date_from: b.date_from, date_to: b.date_to,
-        has_review: !!b.has_review || !!pending[String(b.booking_id)]
+        has_review: !!b.has_review || !!pending[String(b.book_id)]
       };
     })
   };
 }
 
 function bookingsOf_(user) {
+  return allBookings_(user).filter(function (b) { return String(b.rep_telegram_id) === user.id; });
+}
+
+/** В базе поле называется book_id; прежнее имя booking_id тоже понимаем. */
+function allBookings_(user) {
   const all = prop_('BOOKINGS_URL') ? loadBookings_() : testBookings_(user);
-  return all.filter(function (b) { return String(b.rep_telegram_id) === user.id; });
+  all.forEach(function (b) { if (b.book_id === undefined) b.book_id = b.booking_id; });
+  return all;
 }
 
 /** Список Юры, кэш 5 минут. Кэш Google хранит до 100 КБ в ячейке, поэтому сжимаем и режем. */
@@ -165,16 +172,16 @@ function loadBookings_() {
 /** Вымышленные брони в формате GET /bookings. Первые три достаются тому, кто открыл форму. */
 function testBookings_(user) {
   const day = function (shift) { return Utilities.formatDate(new Date(Date.now() + shift * 86400000), tz_(), 'yyyy-MM-dd'); };
-  const row = function (id, num, client, dest, hotel, from, to, has, rep, repId) {
-    return { booking_id: id, booking_number: num, client_full_name: client, destination: dest, hotel: hotel,
+  const row = function (id, client, dest, hotel, from, to, has, rep, repId) {
+    return { book_id: id, client_full_name: client, destination: dest, hotel: hotel,
       date_from: day(from), date_to: day(to), rep_name: rep, rep_telegram_id: repId, has_review: has };
   };
   const me = user.name || 'Тестовый оператор';
   return [
-    row(90001, 'TEST-10482', 'Тестов Игорь Петрович', 'Хургада', 'Sunrise Resort', -12, -5, false, me, user.id),
-    row(90002, 'TEST-10471', 'Примерова Анна Сергеевна', 'Анталья', 'Rixos Premium', -6, 1, false, me, user.id),
-    row(90003, 'TEST-10455', 'Образцов Дмитрий Андреевич', 'Мальдивы', '', -14, -4, true, me, user.id),
-    row(90004, 'TEST-10440', 'Чужой Клиент Другого Оператора', 'Дубай', 'Atlantis', -9, -2, false, 'Другой оператор', '1')
+    row(90001, 'Тестов Игорь Петрович', 'Хургада', 'Sunrise Resort', -12, -5, false, me, user.id),
+    row(90002, 'Примерова Анна Сергеевна', 'Анталья', 'Rixos Premium', -6, 1, false, me, user.id),
+    row(90003, 'Образцов Дмитрий Андреевич', 'Мальдивы', '', -14, -4, true, me, user.id),
+    row(90004, 'Чужой Клиент Другого Оператора', 'Дубай', 'Atlantis', -9, -2, false, 'Другой оператор', '1')
   ];
 }
 
@@ -262,8 +269,8 @@ function saveReview_(req, user) {
 
     const mine = bookingsOf_(user);
     let booking = manual
-      ? mine.find(function (b) { return sameNumber_(b.booking_number, manual.booking_number); })   // бронь всё-таки есть в списке
-      : mine.find(function (b) { return String(b.booking_id) === String(req.booking_id); });
+      ? mine.find(function (b) { return sameNumber_(b.book_id, manual.number); })   // бронь всё-таки есть в списке
+      : mine.find(function (b) { return String(b.book_id) === String(req.book_id); });
     let status = 'new';
     if (!booking && manual) {
       booking = manualBooking_(manual, mine, rows, user);
@@ -271,10 +278,10 @@ function saveReview_(req, user) {
       if (large.length) throw fail_('file_too_large', 'Для брони не из списка файлы больше 30 МБ не принимаются. Обрежьте видео или снизьте качество');
     }
     if (!booking) throw fail_('booking_not_owned', 'Эта бронь не ваша или уже выпала из списка');
-    if (booking.has_review || pendingBookingIds_(rows)[String(booking.booking_id)]) throw fail_('review_exists', 'По этой брони отзыв уже есть');
+    if (booking.has_review || pendingBookingIds_(rows)[String(booking.book_id)]) throw fail_('review_exists', 'По этой брони отзыв уже есть');
 
     const now = new Date();
-    const prefix = (booking.booking_id || fileSafe_(booking.booking_number)) + '_' + Utilities.formatDate(now, tz_(), 'yyyyMMdd') + '_';
+    const prefix = (booking.book_id || fileSafe_(booking.manual_number)) + '_' + Utilities.formatDate(now, tz_(), 'yyyyMMdd') + '_';
     const files = checkMedia_(ids, user, rows).map(function (f, i) {
       return { id: f.id, parents: f.parents, type: f.mimeType.split('/')[0], name: prefix + (i + 1) + '.' + extension_(f.name, f.mimeType) };
     });
@@ -289,7 +296,7 @@ function saveReview_(req, user) {
     const names = function (type) { return files.filter(function (f) { return f.type === type; }).map(function (f) { return f.name; }).join(', '); };
     const row = {
       review_id: 'R-' + number, created_at: Utilities.formatDate(now, tz_(), 'yyyy-MM-dd HH:mm'),
-      booking_id: booking.booking_id, booking_number: booking.booking_number, client_full_name: booking.client_full_name,
+      book_id: booking.book_id, manual_number: booking.manual_number || '', client_full_name: booking.client_full_name,
       destination: booking.destination, rep_name: booking.rep_name, rep_telegram_id: user.id,
       publish_consent: req.publish_consent ? 'Да' : 'Нет', text: text, photo_files: names('image'), video_files: names('video'),
       status: status, client_request_id: req.client_request_id, file_ids: files.map(function (f) { return f.id; }).join(', '),
@@ -307,8 +314,8 @@ function saveReview_(req, user) {
 
 function manualFields_(m) {
   const clean = function (v) { return String(v || '').replace(/\s+/g, ' ').trim(); };
-  const out = { rep_name: clean(m.rep_name).slice(0, 100), booking_number: clean(m.booking_number).replace(/^[#№]\s*/, '').slice(0, 60) };
-  if (!out.booking_number) throw fail_('validation_error', 'Напишите номер брони');
+  const out = { rep_name: clean(m.rep_name).slice(0, 100), number: clean(m.number).replace(/^[#№]\s*/, '').slice(0, 60) };
+  if (!out.number) throw fail_('validation_error', 'Напишите номер брони');
   return out;
 }
 
@@ -317,14 +324,15 @@ function manualBooking_(manual, mine, rows, user) {
   const name = mine.length ? mine[0].rep_name : manual.rep_name;
   if (!name) throw fail_('validation_error', 'Напишите, как вас зовут');
   const open = rows.filter(function (r) { return isManual_(r) && String(r.rep_telegram_id) === user.id; });
-  if (open.some(function (r) { return sameNumber_(r.booking_number, manual.booking_number); })) throw fail_('review_exists', 'По этой брони вы уже отправили отзыв, мы его проверяем');
+  if (open.some(function (r) { return sameNumber_(r.manual_number, manual.number); })) throw fail_('review_exists', 'По этой брони вы уже отправили отзыв, мы его проверяем');
   if (open.length >= MANUAL_MAX_OPEN) throw fail_('validation_error', 'Слишком много отзывов ждут проверки. Напишите в группу «Absolute Отзывы»');
-  return { booking_id: '', booking_number: manual.booking_number, client_full_name: '', destination: '', rep_name: name };
+  return { book_id: '', manual_number: manual.number, client_full_name: '', destination: '', rep_name: name };
 }
 
-function isManual_(row) { return row.status === STATUS_UNKNOWN_REP || row.status === STATUS_UNKNOWN_BOOKING; }
-function hasBookingId_(row) { return String(row.booking_id).trim() !== ''; }
-/** Без booking_id отзыв не уходит ни в группу, ни Юре, какой бы ни был статус. */
+/** Отзыв ждёт проверки: пока нет book_id, он не разобран, даже если статус поменяли руками. */
+function isManual_(row) { return !hasBookingId_(row) || row.status === STATUS_UNKNOWN_REP || row.status === STATUS_UNKNOWN_BOOKING; }
+function hasBookingId_(row) { return String(row.book_id || '').trim() !== ''; }
+/** Без book_id отзыв не уходит ни в группу, ни Юре, какой бы ни был статус. */
 function isReady_(row) { return !!row.review_id && row.status === 'new' && hasBookingId_(row); }
 function sameNumber_(a, b) {
   const norm = function (v) { return String(v).toLowerCase().replace(/[\s#№]/g, ''); };
@@ -361,7 +369,7 @@ function checkMedia_(ids, user, rows) {
 /** Форма вызывает сразу после сохранения, чтобы оператор не ждал отправки видео. */
 function postCard_(req, user) {
   const row = readRows_().find(function (r) { return r.review_id === req.review_id; });
-  if (!row || String(row.rep_telegram_id) !== user.id) throw fail_('validation_error', 'Отзыв не найден');
+  if (!row || (String(row.rep_telegram_id) !== user.id && !isChecker_(user))) throw fail_('validation_error', 'Отзыв не найден');
   return { posted: isManual_(row) ? deliverManual_('manual_' + row.review_id + '_') : publishRow_(row.review_id) };
 }
 
@@ -377,9 +385,27 @@ function retryCards() {
   if (Date.now() - started < 60000) deliverManual_('manual_');
 }
 
-/** booking_id заполнили руками: значит, бронь проверена, дальше отзыв идёт обычным путём. */
+/** book_id заполнили: значит, бронь проверена, дальше отзыв идёт обычным путём. */
 function releaseChecked_() {
-  readRows_().filter(function (r) { return isManual_(r) && hasBookingId_(r); }).forEach(function (r) { setCell_(r.review_id, 'status', 'new'); });
+  readRows_().filter(function (r) { return isManual_(r) && hasBookingId_(r); }).forEach(releaseRow_);
+}
+
+/** Дописывает данные брони, если она есть в списке, и ставит book_id в имена файлов. Статус меняем последним. */
+function releaseRow_(row) {
+  const id = row.review_id;
+  try {
+    const known = allBookings_({ id: String(row.rep_telegram_id), name: String(row.rep_name) }).find(function (b) { return sameNumber_(b.book_id, row.book_id); });
+    if (known) {
+      const from = { client_full_name: known.client_full_name, destination: known.destination, hotel: known.hotel, dates: datesText_(known.date_from, known.date_to) };
+      Object.keys(from).forEach(function (c) { if (!row[c] && from[c]) setCell_(id, c, from[c]); });
+    }
+  } catch (err) { console.error(id + ': данные брони не дописаны: ' + err); }
+  try {
+    const rename = function (name) { return String(name).replace(/^.*(_\d{8}_\d+\.[^.]+)$/, fileSafe_(row.book_id) + '$1'); };
+    split_(row.file_ids).forEach(function (f) { Drive.Files.update({ name: rename(Drive.Files.get(f, { fields: 'id,name' }).name) }, f, null, {}); });
+    ['photo_files', 'video_files'].forEach(function (c) { if (row[c]) setCell_(id, c, split_(row[c]).map(rename).join(', ')); });
+  } catch (err) { console.error(id + ': файлы не переименованы: ' + err); }
+  setCell_(id, 'status', 'new');
 }
 
 function publishRow_(reviewId) {
@@ -457,18 +483,18 @@ function batches_(files) {
 function sendBatch_(chat, batch, done) {
   const blob = function (f) { return DriveApp.getFileById(f.id).getBlob().setName(f.name); };
   try {
-    let result;
+    let result;   // список отправленных сообщений
     if (batch.length > 1) {
       const payload = { chat_id: chat, media: JSON.stringify(batch.map(function (f, i) { return { type: f.kind, media: 'attach://file' + i }; })) };
       batch.forEach(function (f, i) { payload['file' + i] = blob(f); });
-      result = telegram_('sendMediaGroup', payload)[0];
+      result = telegram_('sendMediaGroup', payload);
     } else {
       const kind = batch[0].kind;
       const payload = { chat_id: chat };
       payload[kind] = blob(batch[0]);
-      result = telegram_('send' + kind.charAt(0).toUpperCase() + kind.slice(1), payload);
+      result = [telegram_('send' + kind.charAt(0).toUpperCase() + kind.slice(1), payload)];
     }
-    done(batch, result.message_id);
+    done(batch, result[0].message_id, false, result.map(function (m) { return m.message_id; }));
   } catch (err) {
     if (err.telegram !== 400 && err.telegram !== 413) throw err;
     // Telegram не принял файл как фото или видео: пробуем обычным документом.
@@ -485,7 +511,7 @@ function cardMessage_(row, state) {
   const text = cardText_(row);
   const place = [row.hotel, row.destination].filter(Boolean).join(', ');
   const lines = [
-    '<b>Новый отзыв · #' + html_(row.booking_number) + '</b>',
+    '<b>Новый отзыв · #' + html_(row.book_id) + '</b>',
     row.client_full_name && 'Клиент: ' + html_(row.client_full_name),
     html_([place, row.dates].filter(Boolean).join(' · ')),
     consentLine_(row),
@@ -522,13 +548,55 @@ function telegram_(method, payload) {
 // ───────────────────────── Отзывы, заполненные вручную: лично людям из NOTIFY_IDS ─────────────────────────
 // В группу такой отзыв не идёт, пока его не проверят: форму может открыть любой, у кого есть ссылка.
 
-/** У каждого получателя своя очередь: сбой у одного не мешает другому. Запись живёт, пока карточка не дойдёт. */
+/** Проверяющие: те, кому бот пишет лично. Только они видят чужой отзыв и вводят book_id. */
+function isChecker_(user) { return split_(prop_('NOTIFY_IDS')).indexOf(user.id) >= 0; }
+
+function checkedRow_(req, user) {
+  if (!isChecker_(user)) throw fail_('forbidden', 'Вводить book_id могут только проверяющие');
+  const row = readRows_().find(function (r) { return r.review_id === req.review_id; });
+  if (!row) throw fail_('validation_error', 'Отзыв не найден. Возможно, его удалили из таблицы');
+  return row;
+}
+
+function getManual_(req, user) {
+  const r = checkedRow_(req, user);
+  return {
+    review_id: r.review_id, open: isManual_(r), book_id: String(r.book_id || ''), manual_number: String(r.manual_number), rep_name: String(r.rep_name),
+    created_at: String(r.created_at), publish_consent: r.publish_consent === 'Да', text: String(r.text), files: split_(r.file_ids).length
+  };
+}
+
+/** Кнопка в личной карточке: сохраняет book_id и убирает карточку у всех получателей. */
+function setBookId_(req, user) {
+  const value = String(req.book_id || '').trim().replace(/^[#№]\s*/, '');
+  if (!/^[\w-]{1,40}$/.test(value)) throw fail_('validation_error', 'В book_id могут быть только цифры, латинские буквы и дефис');
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) throw fail_('busy', 'Сервер занят, нажмите ещё раз');
+  try {
+    const row = checkedRow_(req, user);
+    if (!isManual_(row)) return { already: true, book_id: String(row.book_id) };
+    const twin = readRows_().find(function (r) { return r.status === 'new' && sameNumber_(r.book_id, value); });
+    if (twin) throw fail_('review_exists', 'По этой брони уже есть отзыв ' + twin.review_id);
+    row.book_id = /^[1-9]\d{0,14}$/.test(value) ? Number(value) : value;
+    setCell_(row.review_id, 'book_id', row.book_id);
+    releaseRow_(row);
+    SpreadsheetApp.flush();
+  } finally {
+    lock.releaseLock();
+  }
+  deliverManual_('manual_' + req.review_id + '_');
+  return { already: false, book_id: value };
+}
+
+/** У каждого получателя своя запись: сбой у одного не мешает другому. Она хранит номера сообщений, чтобы потом их удалить. */
 function queueManual_(reviewId, user) {
   const to = split_(prop_('NOTIFY_IDS'));
   if (!to.length) console.error(reviewId + ': некому писать лично, заполните NOTIFY_IDS');
   to.forEach(function (id) {
-    PropertiesService.getScriptProperties().setProperty('manual_' + reviewId + '_' + id, JSON.stringify({
-      review: reviewId, to: id, name: user.name.slice(0, 130), username: user.username, at: Date.now(), card: false, sent: [], failed: 0, busy: 0
+    const key = 'manual_' + reviewId + '_' + id;
+    const old = JSON.parse(prop_(key) || '{}');
+    if (!(old.messages || []).length) PropertiesService.getScriptProperties().setProperty(key, JSON.stringify({
+      review: reviewId, to: id, name: user.name.slice(0, 130), username: user.username, at: Date.now(), done: false, messages: [], sent: [], failed: 0, busy: 0
     }));
   });
 }
@@ -536,7 +604,12 @@ function queueManual_(reviewId, user) {
 function deliverManual_(prefix) {
   const started = Date.now();
   let all = true;
-  Object.keys(PropertiesService.getScriptProperties().getProperties()).filter(function (k) { return k.indexOf(prefix) === 0; }).sort().forEach(function (key) {
+  const saved = PropertiesService.getScriptProperties().getProperties();
+  const open = {};
+  readRows_().forEach(function (r) { if (isManual_(r)) open[r.review_id] = true; });
+  Object.keys(saved).filter(function (k) { return k.indexOf(prefix) === 0; }).sort().forEach(function (key) {
+    const state = JSON.parse(saved[key]);
+    if (state.done && open[state.review]) return;   // доставлено, ждёт book_id
     if (Date.now() - started > 60000) { all = false; return; }   // остальное дошлёт триггер
     try { if (!deliverManualOne_(key)) all = false; } catch (err) {
       all = false;
@@ -557,7 +630,12 @@ function deliverManualOne_(key) {
     if (!state) return true;
     if (state.busy > started) return false;
     row = readRows_().find(function (r) { return r.review_id === state.review; });
-    if (!row || started - state.at > NOTE_LIFETIME_MS) { props.deleteProperty(key); return false; }
+    state.messages = state.messages || [];
+    if (row && isManual_(row) && started - state.at > NOTE_LIFETIME_MS) {   // три дня не доходит: больше не пробуем
+      state.done = true;
+      props.setProperty(key, JSON.stringify(state));
+      return false;
+    }
     state.busy = started + POST_CLAIM_MS;
     props.setProperty(key, JSON.stringify(state));
   } finally {
@@ -565,19 +643,29 @@ function deliverManualOne_(key) {
   }
   const save = function () { props.setProperty(key, JSON.stringify(state)); };
   try {
+    if (!row || !isManual_(row)) {   // отзыв уже разобран
+      removeMessages_(state, row);
+      props.deleteProperty(key);
+      return true;
+    }
     // Сначала текст: если человек не нажал Start, узнаем об этом до отправки тяжёлых файлов.
-    if (!state.card) {
-      telegram_('sendMessage', { chat_id: state.to, parse_mode: 'HTML', text: manualCard_(row, state) });
-      state.card = true;
+    if (!state.messages.length) {
+      state.messages.push(telegram_('sendMessage', {
+        chat_id: state.to, parse_mode: 'HTML', text: manualCard_(row, state),
+        reply_markup: JSON.stringify({ inline_keyboard: [[{ text: 'Ввести book_id', url: need_('FORM_LINK') + '?startapp=' + row.review_id }]] })
+      }).message_id);
       save();
     }
-    sendFiles_(state.to, row, state, started, function (batch, messageId, lost) {
+    sendFiles_(state.to, row, state, started, function (batch, messageId, lost, all) {
       batch.forEach(function (f) { state.sent.push(f.id); });
+      state.messages = state.messages.concat(all || []);
       if (lost) state.failed++;
       save();
     });
-    if (state.failed) telegram_('sendMessage', { chat_id: state.to, text: row.review_id + ': не удалось показать файлов: ' + state.failed + '. Они сохранены на Drive.' });
-    props.deleteProperty(key);
+    if (state.failed) state.messages.push(telegram_('sendMessage', { chat_id: state.to, text: row.review_id + ': не удалось показать файлов: ' + state.failed + '. Они сохранены на Drive.' }).message_id);
+    state.done = true;
+    state.busy = 0;
+    save();
     return true;
   } catch (err) {
     state.busy = 0;
@@ -586,17 +674,32 @@ function deliverManualOne_(key) {
   }
 }
 
+/** Свои сообщения бот может удалить в течение 48 часов. Более старую карточку заменяет короткой отметкой. */
+function removeMessages_(state, row) {
+  state.messages.forEach(function (id, i) {
+    try {
+      telegram_('deleteMessage', { chat_id: state.to, message_id: String(id) });
+    } catch (err) {
+      if (err.telegram !== 400 && err.telegram !== 403) throw err;
+      if (i) return;
+      try {
+        telegram_('editMessageText', { chat_id: state.to, message_id: String(id), text: '✅ ' + state.review + ' разобран' + (row ? ', book_id ' + row.book_id : '') });
+      } catch (_) {}   // человек уже удалил сообщение сам
+    }
+  });
+}
+
 function manualCard_(row, state) {
   const id = String(row.rep_telegram_id);
   return [
-    '<b>Отзыв вручную · #' + html_(row.booking_number) + '</b>',
+    '<b>Отзыв вручную · ' + html_(row.manual_number) + '</b>',
     row.status === STATUS_UNKNOWN_BOOKING ? '❓ Оператор не нашёл эту бронь в своём списке' : '❓ Человека нет в базе или у него нет свежих броней',
     (row.status === STATUS_UNKNOWN_BOOKING ? 'Оператор: ' : 'Назвался: ') + html_(row.rep_name),
     'В Telegram: <a href="tg://user?id=' + id + '">' + html_(state.name || 'без имени') + '</a>' + (state.username ? ' · @' + html_(state.username) : ''),
     'Telegram ID: <code>' + id + '</code>',
     consentLine_(row),
     '<blockquote>' + html_(cardText_(row)) + '</blockquote>',
-    'В таблице: ' + row.review_id + ', статус «' + html_(row.status) + '». Впишите в таблице booking_id, и в течение 10 минут отзыв уйдёт в группу и в базу.'
+    'В таблице: ' + row.review_id + '. Введите book_id, и отзыв уйдёт в группу и в базу, а это сообщение удалится у всех.'
   ].join('\n');
 }
 
@@ -655,7 +758,7 @@ function receiveLarge_(m) {
   const got = split_(row.large_files_messages);
   if (got.indexOf(String(m.message_id)) >= 0) return;
   const from = m.from ? [m.from.first_name, m.from.last_name].filter(Boolean).join(' ') : '';
-  const text = 'Файл к отзыву ' + row.review_id + '\nБронь: #' + row.booking_number + '\nКлиент: ' + row.client_full_name + (from ? '\nПрислано: ' + from : '');
+  const text = 'Файл к отзыву ' + row.review_id + '\nБронь: #' + row.book_id + '\nКлиент: ' + row.client_full_name + (from ? '\nПрислано: ' + from : '');
   split_(prop_('NOTIFY_IDS')).forEach(function (to) {
     PropertiesService.getScriptProperties().setProperty('note_' + m.message_id + '_' + to,
       JSON.stringify({ to: to, text: text, chat: String(m.chat.id), message: m.message_id, at: Date.now() }));
@@ -716,7 +819,7 @@ function listNew_() {
       names.sort(function (a, b) { return number(a) - number(b); });
       const ids = split_(r.file_ids);
       return {
-        review_id: r.review_id, created_at: r.created_at, booking_id: r.booking_id, booking_number: r.booking_number,
+        review_id: r.review_id, created_at: r.created_at, book_id: r.book_id,
         client_full_name: r.client_full_name, destination: r.destination, rep_name: r.rep_name,
         rep_telegram_id: String(r.rep_telegram_id), publish_consent: r.publish_consent === 'Да', text: String(r.text),
         large_files: split_(r.large_files),   // эти файлы остались в Telegram, методом getFile их не получить
@@ -775,6 +878,10 @@ function setup() {
   } else {
     // Колонки добавляем только справа, чтобы не сдвинуть уже сохранённые отзывы.
     const head = sheet.getDataRange().getValues()[0].filter(Boolean);
+    const renamed = { booking_id: 'book_id', booking_number: 'manual_number' };
+    head.forEach(function (name, i) {
+      if (renamed[name]) { head[i] = renamed[name]; sheet.getRange(1, i + 1).setValue(head[i]); }
+    });
     if (head.join() !== COLUMNS.slice(0, head.length).join()) throw new Error('На листе Reviews другие заголовки. Переименуйте этот лист и запустите setup ещё раз: нужный лист создастся сам');
     COLUMNS.slice(head.length).forEach(function (name, i) { sheet.getRange(1, head.length + i + 1).setValue(name); });
   }
@@ -822,6 +929,14 @@ function testNotify() {
       console.log(id + ': дошло');
     } catch (err) { console.log(id + ': не дошло, человеку нужно нажать Start в чате с ботом. ' + err); }
   });
+}
+
+/** Заново шлёт личные карточки по неразобранным отзывам тем, у кого их нет. Например, после добавления человека в NOTIFY_IDS. */
+function resendManual() {
+  const rows = readRows_().filter(isManual_);
+  rows.forEach(function (r) { queueManual_(r.review_id, { name: String(r.rep_name), username: '' }); });
+  deliverManual_('manual_');
+  console.log('Неразобранных отзывов: ' + rows.length);
 }
 
 /** Шаг 3. Сообщение с кнопкой «Добавить отзыв». Его нужно закрепить в группе. */
@@ -879,7 +994,7 @@ function setCell_(reviewId, column, value) {
 
 function pendingBookingIds_(rows) {
   const out = {};
-  rows.forEach(function (r) { if (r.status === 'new') out[String(r.booking_id)] = true; });
+  rows.forEach(function (r) { if (r.status === 'new') out[String(r.book_id)] = true; });
   return out;
 }
 

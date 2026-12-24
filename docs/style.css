@@ -73,3 +73,7 @@ footer > * { width: 100%; max-width: 532px; margin: 0 auto; }
 .big { font-size: 20px; color: #111; text-transform: none; outline: none; }
 .tick { width: 72px; height: 72px; border-radius: 36px; background: #e3f2e8; color: #2f8f5b; display: flex; align-items: center; justify-content: center; }
 @media (prefers-reduced-motion: reduce) { .bar i { transition: none; } }
+
+.plainbox { background: #f6f8fa; border-color: #e1e5ea; }
+.booking.plainbox small { color: #5f6b77; }
+.quote { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Отзыв клиента</title>
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=4">
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body>
@@ -26,7 +26,7 @@
       <h2 id="h1">1. Бронь</h2>
       <div id="picker">
         <label for="q">Поиск по номеру или фамилии клиента</label>
-        <input id="q" type="search" autocomplete="off" placeholder="например, 10482 или Иванов">
+        <input id="q" type="search" autocomplete="off" placeholder="например, 90001 или Иванов">
         <p class="hint">Ваши брони за последние 10 дней</p>
         <div id="list"></div>
         <button type="button" id="toManual" class="link" hidden>Не вижу своей брони</button>
@@ -39,7 +39,7 @@
         </div>
         <div>
           <label for="mNumber">Номер брони</label>
-          <input id="mNumber" class="field" type="text" autocomplete="off" maxlength="60" placeholder="например, 10482">
+          <input id="mNumber" class="field" type="text" autocomplete="off" maxlength="60" placeholder="например, 90001">
         </div>
         <button type="button" id="toList" class="link">Вернуться к списку броней</button>
       </div>
@@ -83,6 +83,32 @@
   </footer>
 </form>
 
+<form id="check" hidden novalidate>
+  <main>
+    <section aria-labelledby="cTitle">
+      <h2 id="cTitle"></h2>
+      <div class="booking plainbox">
+        <small>Номер, который ввёл человек</small>
+        <strong id="cNumber"></strong>
+        <span id="cName"></span>
+        <span id="cInfo"></span>
+      </div>
+      <p id="cText" class="quote"></p>
+    </section>
+    <section>
+      <div>
+        <label for="cId">book_id из базы</label>
+        <input id="cId" class="field" type="text" autocomplete="off" maxlength="41">
+      </div>
+      <p class="hint">После сохранения отзыв уйдёт в группу и в базу, а карточка в чате с ботом удалится у всех.</p>
+    </section>
+  </main>
+  <footer>
+    <p id="cErr" class="err" role="alert"></p>
+    <button id="cSave" class="main">Сохранить</button>
+  </footer>
+</form>
+
 <main id="done" class="center" hidden>
   <div class="tick"><svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg></div>
   <h2 class="big" tabindex="-1">Отзыв сохранён</h2>
@@ -99,8 +125,8 @@
   <button id="close" class="link">Закрыть</button>
 </main>
 
-<script src="config.js"></script>
-<script src="demo.js"></script>
-<script src="app.js"></script>
+<script src="config.js?v=4"></script>
+<script src="demo.js?v=4"></script>
+<script src="app.js?v=4"></script>
 </body>
 </html>
