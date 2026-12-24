@@ -6,7 +6,7 @@
  *   GROUP_CHAT_ID  ID группы; заполнит функция findGroup
  *   FORM_LINK      ссылка вида https://t.me/<бот>/<app>
  *   NOTIFY_IDS     Telegram ID через запятую: кому бот пишет лично о тяжёлых файлах и отзывах, заполненных вручную; подскажет findPeople
- *   BOOKINGS_URL   адрес метода Юры; пока пусто, работает вымышленный список броней
+ *   BOOKINGS_URL   адрес метода Юры без ключа; пока пусто, работает вымышленный список броней
  *   BOOKINGS_KEY   ключ API Юры
  *   TEST_NEW_REPS  только для тестовых броней: Telegram ID через запятую, которых будто бы ещё нет в базе
  *   SHEET_ID       ссылка на готовую таблицу; если пусто, setup создаст новую
@@ -158,12 +158,9 @@ function loadBookings_(fresh) {
   }
   let items;
   try {
-    const res = UrlFetchApp.fetch(prop_('BOOKINGS_URL'), { headers: { 'X-API-Key': prop_('BOOKINGS_KEY') || '' }, muteHttpExceptions: true });
-    if (res.getResponseCode() !== 200) throw new Error('HTTP ' + res.getResponseCode());
-    items = JSON.parse(res.getContentText('UTF-8')).items;
-    if (!Array.isArray(items)) throw new Error('В ответе нет items');
+    items = fetchBookings_();
   } catch (err) {
-    console.error('Список броней не получен: ' + err);
+    console.error('Список броней не получен: ' + hideKey_(err));
     throw fail_('upstream_error', 'Не удалось получить список броней. Попробуйте ещё раз через минуту');
   }
   const packed = Utilities.base64Encode(Utilities.gzip(Utilities.newBlob(JSON.stringify(items), 'application/json')).getBytes());
@@ -173,6 +170,25 @@ function loadBookings_(fresh) {
   values.bookings_n = String(n);
   cache.putAll(values, BOOKINGS_CACHE_SEC);
   return items;
+}
+
+/** Метод Юры ждёт ключ в адресе: …/bookings4telegram.pl?X-API-Key=ключ */
+function fetchBookings_() {
+  const url = need_('BOOKINGS_URL').trim();
+  const res = UrlFetchApp.fetch(url + (url.indexOf('?') < 0 ? '?' : '&') + 'X-API-Key=' + encodeURIComponent(need_('BOOKINGS_KEY').trim()), { muteHttpExceptions: true });
+  if (res.getResponseCode() !== 200) throw new Error('HTTP ' + res.getResponseCode());
+  const body = JSON.parse(res.getContentText('UTF-8'));
+  const items = Array.isArray(body) ? body : body && body.items;
+  if (!Array.isArray(items)) throw new Error('В ответе нет списка items. Поля ответа: ' + Object.keys(body || {}).join(', '));
+  return items;
+}
+
+/** Google пишет в ошибку полный адрес запроса: ключу в журнале не место. */
+function hideKey_(err) {
+  const key = (prop_('BOOKINGS_KEY') || '').trim();
+  let text = String(err);
+  if (key) [key, encodeURIComponent(key)].forEach(function (k) { text = text.split(k).join('***'); });
+  return text;
 }
 
 /** Вымышленные брони в формате GET /bookings. Первые три достаются тому, кто открыл форму. */
@@ -933,6 +949,22 @@ function findGroup() {
   } else {
     console.log(groups.length ? 'Групп несколько: впишите нужный номер в свойство GROUP_CHAT_ID' : 'Группа не найдена: напишите в ней /start@имя_бота и запустите ещё раз');
   }
+}
+
+/** Проверяет метод Юры: сколько броней пришло и как выглядят поля. Буквы и цифры скрыты, чтобы данные клиентов не попали в журнал. */
+function checkBookings() {
+  let items;
+  try { items = fetchBookings_(); } catch (err) { console.log('Не получилось: ' + hideKey_(err)); return; }
+  console.log('Броней: ' + items.length);
+  if (!items.length) return;
+  const mask = function (v) { return typeof v === 'string' ? '"' + v.slice(0, 40).replace(/[A-Za-zА-Яа-яЁё]/g, 'x').replace(/\d/g, '9') + '"' : v === null || typeof v === 'boolean' ? String(v) : typeof v; };
+  const names = {};
+  items.forEach(function (b) { Object.keys(b).forEach(function (k) { names[k] = names[k] || {}; if (Object.keys(names[k]).length < 4) names[k][mask(b[k])] = true; }); });
+  Object.keys(names).forEach(function (k) { console.log(k + ': ' + Object.keys(names[k]).join(' | ')); });
+  const need = ['client_full_name', 'destination', 'date_from', 'date_to', 'rep_name', 'rep_telegram_id', 'has_review'].filter(function (k) { return !names[k]; });
+  if (!names.book_id && !names.booking_id) need.unshift('book_id');
+  console.log(need.length ? 'Не хватает полей: ' + need.join(', ') : 'Все нужные поля есть');
+  console.log('С Telegram ID репа: ' + items.filter(function (b) { return /^[1-9]\d{4,}$/.test(String(b.rep_telegram_id || '').trim()); }).length);
 }
 
 /** Показывает Telegram ID тех, кто нажал Start в личном чате с ботом. Нужные впишите в NOTIFY_IDS через запятую. */

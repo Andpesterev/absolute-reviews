@@ -31,7 +31,7 @@ test('список Юры: большой список, кэш, сбой', () =>
   const w = world(); let hits = 0, code200 = true;
   w.props.BOOKINGS_URL = 'https://yura/bookings'; w.props.BOOKINGS_KEY = 'K';
   const items = Array.from({ length: 4000 }, (_, i) => ({ booking_id: i, extra: require('crypto').randomBytes(40).toString('hex'), client_full_name: 'Ёж ' + i, destination: 'Х', hotel: null, date_from: '2026-12-12', date_to: '2026-12-19', rep_name: 'М', rep_telegram_id: i === 7 ? '5123456789' : '9' + i, has_review: false }));
-  w.bookings = (u, o) => { hits++; assert.equal(o.headers['X-API-Key'], 'K'); return { getResponseCode: () => code200 ? 200 : 500, getContentText: () => JSON.stringify({ items }) }; };
+  w.bookings = (u, o) => { hits++; assert.equal(u, 'https://yura/bookings?X-API-Key=K'); return { getResponseCode: () => code200 ? 200 : 500, getContentText: () => JSON.stringify({ items }) }; };
   for (let i = 0; i < 2; i++) { const r = w.call({ action: 'getMyBookings', initData: w.me }); assert.equal(r.bookings.length, 1); assert.equal(r.bookings[0].client_full_name, 'Ёж 7'); }
   assert.equal(hits, 1);
   assert.deepEqual(w.call({ action: 'getMyBookings', initData: w.initData({ id: 3 }) }), { rep: { name: '' }, accepts_large: true, accepts_manual: true, bookings: [], ok: true });
@@ -176,7 +176,7 @@ test('обновление с прошлой версии: новые колон
 
 test('неизвестный человек: ручной отзыв, личные карточки с файлами, в группу и Юре только после проверки', () => {
   const w = world(), items = [{ booking_id: 5, client_full_name: 'К', destination: 'Х', date_from: '2026-12-12', date_to: '2026-12-19', rep_name: 'М', rep_telegram_id: '8', has_review: false }];
-  w.props.BOOKINGS_URL = 'https://yura/b'; w.bookings = () => ({ getResponseCode: () => 200, getContentText: () => JSON.stringify({ items }) });
+  w.props.BOOKINGS_URL = 'https://yura/b'; w.props.BOOKINGS_KEY = 'K'; w.bookings = () => ({ getResponseCode: () => 200, getContentText: () => JSON.stringify({ items }) });
   w.props.NOTIFY_IDS = '11,22'; w.props.FORM_LINK = 'https://t.me/b/a'; w.me = w.initData({ ...ME, username: 'masha' });
   const f = upload(w, 100, 'image/png', 'a.png').media_id;
   const send = (manual, o) => w.call(review(w, { book_id: undefined, manual, ...o }));
@@ -260,7 +260,7 @@ test('setup переименовывает старые колонки', () => {
 });
 
 test('новый оператор: ID внесли в базу, окно сразу показывает его брони мимо кэша', () => {
-  const w = world(); w.props.NOTIFY_IDS = '11'; w.props.FORM_LINK = 'https://t.me/b/a'; w.props.BOOKINGS_URL = 'https://yura/b';
+  const w = world(); w.props.NOTIFY_IDS = '11'; w.props.FORM_LINK = 'https://t.me/b/a'; w.props.BOOKINGS_URL = 'https://yura/b'; w.props.BOOKINGS_KEY = 'K';
   const b = (book_id, rep_telegram_id, has_review) => ({ book_id, client_full_name: 'К' + book_id, destination: 'Х', date_from: '2026-12-12', date_to: '2026-12-19', rep_name: 'Мария Иванова', rep_telegram_id, has_review });
   let items = [b(5, '', false), b(6, '', true), b(7, '8', false)], up = true;
   w.bookings = () => ({ getResponseCode: () => up ? 200 : 500, getContentText: () => JSON.stringify({ items }) });
@@ -279,4 +279,15 @@ test('TEST_NEW_REPS: человек неизвестен на тестовых �
   const w = world(); w.props.TEST_NEW_REPS = '1, 5123456789';
   const n = () => w.call({ action: 'getMyBookings', initData: w.me }).bookings.length;
   assert.equal(n(), 0); w.props.TEST_NEW_REPS = '1'; assert.equal(n(), 3);
+});
+
+test('checkBookings: формат виден, данные клиентов и ключ в журнал не попадают', () => {
+  const w = world(); w.props.BOOKINGS_URL = 'https://yura/b?x=1'; w.props.BOOKINGS_KEY = ' s+ecret\n';
+  let body = [{ book_id: 77123, client_full_name: 'Иванов Пётр', date_from: '2026-12-01', rep_telegram_id: '5123456789' }];
+  w.bookings = (u) => { assert.equal(u, 'https://yura/b?x=1&X-API-Key=s%2Becret'); if (!body) throw new Error('Address unavailable: ' + u); return { getResponseCode: () => 200, getContentText: () => JSON.stringify(body) }; };
+  const log = () => { w.calls = []; w.gs.checkBookings(); return w.calls.map((c) => c.log || c.error).join('\n'); };
+  let t = log(); assert.match(t, /Броней: 1/); assert.match(t, /date_from: "9999-99-99"/); assert.match(t, /Не хватает полей: destination, date_to, rep_name, has_review/); assert.ok(!/Иванов|77123|5123/.test(t));
+  body = { error: 'x' }; assert.match(log(), /Поля ответа: error/);
+  body = null; t = log(); assert.match(t, /Address unavailable/); assert.ok(!/ecret/.test(t));
+  w.calls = []; w.call({ action: 'getMyBookings', initData: w.me }); assert.ok(!w.calls.some((c) => /ecret/.test(c.error || '')));
 });
