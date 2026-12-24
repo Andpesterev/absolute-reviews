@@ -1,0 +1,349 @@
+(function () {
+  'use strict';
+  const MB = 1024 * 1024;
+  const MAX_FILE = 30 * MB, MAX_FILES = 10;
+  const CHUNK = 3 * MB;       // Google Drive принимает куски, кратные 256 КБ
+  const PARALLEL = 2;
+
+  const $ = (id) => document.getElementById(id);
+  const tg = window.Telegram && window.Telegram.WebApp;
+  const demo = !window.API_URL;
+
+  let bookings = [], sel = null, consent = null, files = [], sending = false, saving = false, requestId = newId();
+
+  // ─── Связь с сервером ───
+
+  /** Обрыв связи помечаем network: такие запросы можно повторять. */
+  async function api(action, data, signal) {
+    const body = { action, initData: tg ? tg.initData : '', ...data };
+    let res;
+    if (demo) {
+      res = await window.demoApi(body);
+    } else {
+      try {
+        // text/plain: иначе браузер шлёт предварительный запрос, на который Apps Script не отвечает
+        const r = await fetch(window.API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), signal });
+        res = await r.json();
+      } catch (e) {
+        if (signal && signal.aborted) throw e;
+        throw Object.assign(new Error('Нет связи с сервером. Проверьте интернет и попробуйте ещё раз'), { network: true });
+      }
+    }
+    if (res.ok) return res;
+    throw Object.assign(new Error(res.error.message), { code: res.error.code, network: res.error.code === 'internal_error' });
+  }
+
+  function newId() {
+    if (crypto.randomUUID) return crypto.randomUUID();
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  // ─── Экраны ───
+
+  function show(id) {
+    ['notice', 'form', 'done'].forEach((s) => { $(s).hidden = s !== id; });
+    window.scrollTo(0, 0);
+  }
+
+  async function load() {
+    show('notice');
+    $('retry').hidden = true;
+    if (!demo && !(tg && tg.initData)) {
+      $('noticeText').textContent = 'Откройте форму из Telegram: кнопка «Добавить отзыв» в группе «Absolute Отзывы».';
+      return;
+    }
+    $('noticeText').textContent = 'Загружаю ваши брони…';
+    try {
+      const r = await api('getMyBookings');
+      bookings = r.bookings;
+      $('rep').textContent = r.rep.name;
+      renderBooking();
+      show('form');
+    } catch (e) {
+      $('noticeText').textContent = e.message;
+      $('retry').hidden = e.code === 'auth_invalid' || e.code === 'auth_expired';
+    }
+  }
+
+  // ─── Бронь ───
+
+  const MONTHS = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+  function dates(b) {
+    const [, m1, d1] = b.date_from.split('-').map(Number), [, m2, d2] = b.date_to.split('-').map(Number);
+    return d1 + (m1 === m2 ? '' : ' ' + MONTHS[m1 - 1]) + '–' + d2 + ' ' + MONTHS[m2 - 1];
+  }
+  const place = (b) => [b.hotel, b.destination].filter(Boolean).join(', ');
+
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text) e.textContent = text;
+    return e;
+  }
+
+  function renderBooking() {
+    $('picker').hidden = !!sel;
+    $('picked').hidden = !sel;
+    if (sel) {
+      $('pName').textContent = sel.client_full_name;
+      $('pNumber').textContent = 'Бронь #' + sel.booking_number + ' · ' + dates(sel);
+      $('pPlace').textContent = place(sel);
+      return;
+    }
+    const norm = (s) => s.toLowerCase().replace(/ё/g, 'е');
+    const q = norm($('q').value.trim());
+    const found = bookings.filter((b) => norm(b.booking_number + ' ' + b.client_full_name).includes(q));
+    $('list').replaceChildren(...found.map((b) => {
+      const item = el('button', 'item');
+      item.type = 'button';
+      item.disabled = b.has_review;
+      item.append(el('b', '', b.client_full_name), el('span', '', '#' + b.booking_number + ' · ' + place(b) + ' · ' + dates(b)));
+      if (b.has_review) item.append(el('span', 'has', 'Отзыв уже есть'));
+      item.onclick = () => { sel = b; touched(); renderBooking(); $('change').focus({ preventScroll: true }); };
+      return item;
+    }));
+    if (!found.length) $('list').append(el('p', 'hint', 'Ничего не найдено. Проверьте номер брони.'));
+  }
+
+  function renderConsent() {
+    $('yes').setAttribute('aria-pressed', consent === true);
+    $('no').setAttribute('aria-pressed', consent === false);
+  }
+
+  /** Пользователь что-то изменил: прячем ошибку, просим Telegram спросить перед закрытием. */
+  function touched() {
+    $('err').textContent = '';
+    if (tg && tg.enableClosingConfirmation) tg.enableClosingConfirmation();
+  }
+
+  // ─── Фото и видео ───
+
+  const isVideo = (f) => f.type.startsWith('video/') || /\.(mp4|mov|webm|3gp|mkv)$/i.test(f.name);
+  const isMedia = (f) => /^(image|video)\//.test(f.type) || (!f.type && /\.(jpe?g|png|webp|hei[cf]|gif|mp4|mov|webm|3gp|mkv)$/i.test(f.name));
+  const mb = (n) => (n / MB < 0.1 ? 0.1 : n / MB).toFixed(1).replace('.', ',') + ' МБ';
+
+  function addFiles(list) {
+    const problems = [];
+    for (const file of list) {
+      if (!isMedia(file)) { problems.push('«' + file.name + '» не фото и не видео.'); continue; }
+      if (!file.size) { problems.push('«' + file.name + '» пустой.'); continue; }
+      if (file.size > MAX_FILE) { problems.push('«' + file.name + '» весит ' + mb(file.size) + ', а можно до 30 МБ. Обрежьте видео или снизьте качество.'); continue; }
+      if (files.length >= MAX_FILES) { problems.push('Больше 10 файлов добавить нельзя.'); break; }
+      const item = { file, status: 'wait', sent: 0, abort: new AbortController() };
+      files.push(item);
+      makeTile(item);
+      touched();
+    }
+    $('fileErr').textContent = problems.join(' ');
+    $('add').hidden = files.length >= MAX_FILES;
+    pump();
+  }
+
+  function makeTile(item) {
+    const video = isVideo(item.file), kind = video ? 'видео' : 'фото';
+    item.url = URL.createObjectURL(item.file);
+    item.el = el('div', 'tile');
+    const pic = el(video ? 'video' : 'img');
+    if (video) { pic.muted = true; pic.playsInline = true; pic.preload = 'metadata'; pic.src = item.url + '#t=0.1'; } else { pic.alt = ''; pic.src = item.url; }
+    pic.onerror = () => pic.remove();   // браузер не умеет показать (например, HEIC): останется подпись
+    const x = el('button', 'x');
+    x.type = 'button';
+    x.setAttribute('aria-label', 'Удалить ' + kind + ' ' + item.file.name);
+    x.onclick = () => { if (!sending) removeFile(item); };
+    item.state = el('div');
+    item.el.append(pic, el('span', 'tag', kind + ' · ' + mb(item.file.size)), item.state, x);
+    $('tiles').insertBefore(item.el, $('add'));
+    renderTile(item);
+  }
+
+  function renderTile(item) {
+    item.state.replaceChildren();
+    if (item.status === 'wait' || item.status === 'load') {
+      const pct = Math.round(item.sent / item.file.size * 100);
+      const box = el('div', 'load', item.status === 'wait' ? 'в очереди' : pct + '%');
+      const bar = el('div', 'bar'), fill = el('i');
+      fill.style.width = pct + '%';
+      bar.append(fill);
+      box.append(bar);
+      item.state.append(box);
+    } else if (item.status === 'error') {
+      const redo = el('button', 'redo', 'Не загрузилось. Повторить');
+      redo.type = 'button';
+      redo.onclick = () => { item.status = 'wait'; renderTile(item); pump(); };
+      item.state.append(redo);
+    }
+    renderSubmit();
+  }
+
+  function removeFile(item) {
+    item.abort.abort();
+    URL.revokeObjectURL(item.url);
+    item.el.remove();
+    files = files.filter((f) => f !== item);
+    $('add').hidden = false;
+    $('fileErr').textContent = '';
+    pump();
+    renderSubmit();
+  }
+
+  function pump() {
+    while (files.filter((f) => f.status === 'load').length < PARALLEL) {
+      const next = files.find((f) => f.status === 'wait');
+      if (!next) return;
+      next.status = 'load';
+      renderTile(next);
+      upload(next).then(() => { next.status = 'ok'; }, (e) => {
+        next.status = 'error';
+        if (!next.abort.signal.aborted) $('fileErr').textContent = e.message;
+      }).then(() => { if (files.includes(next)) { renderTile(next); pump(); finishIfWaiting(); } });
+    }
+  }
+
+  async function upload(item) {
+    const { file } = item, signal = item.abort.signal;
+    if (!item.uploadId) {
+      item.uploadId = (await again(() => api('startUpload', { file_name: file.name, mime_type: file.type, size: file.size }, signal), signal)).upload_id;
+      item.sent = 0;
+    }
+    let ask = item.sent > 0, tries = 0;
+    for (;;) {
+      let r;
+      try {
+        // После сбоя сначала спрашиваем, сколько байт дошло, и продолжаем с этого места
+        r = await api('uploadChunk', ask ? { upload_id: item.uploadId } : {
+          upload_id: item.uploadId, offset: item.sent, data_base64: await base64(file.slice(item.sent, item.sent + CHUNK))
+        }, signal);
+      } catch (e) {
+        if (e.code === 'upload_not_found') item.uploadId = null;
+        if (!e.network || ++tries > 4) throw e;
+        await pause(1000 * 2 ** tries, signal);
+        ask = true;
+        continue;
+      }
+      if (r.done) { item.mediaId = r.media_id; item.sent = file.size; return; }
+      if (r.next_offset > item.sent) tries = 0;
+      ask = false;
+      item.sent = r.next_offset;
+      renderTile(item);
+    }
+  }
+
+  async function again(fn, signal) {
+    for (let i = 1; ; i++) {
+      try { return await fn(); } catch (e) {
+        if (!e.network || i > 3) throw e;
+        await pause(1000 * 2 ** i, signal);
+      }
+    }
+  }
+
+  const pause = (ms, signal) => new Promise((ok, no) => {
+    setTimeout(() => (signal && signal.aborted ? no(new Error('Отменено')) : ok()), ms);
+  });
+
+  const base64 = (blob) => new Promise((ok, no) => {
+    const r = new FileReader();
+    r.onload = () => ok(r.result.slice(r.result.indexOf(',') + 1));
+    r.onerror = () => no(new Error('Телефон не отдал файл. Добавьте его ещё раз'));
+    r.readAsDataURL(blob);
+  });
+
+  // ─── Отправка ───
+
+  function problem() {
+    if (!sel) return 'Выберите бронь';
+    if (consent === null) return 'Отметьте, разрешил ли клиент публикацию';
+    if (!$('text').value.trim()) return 'Добавьте текст отзыва';
+    if (files.some((f) => f.status === 'error')) return 'Один из файлов не загрузился. Повторите загрузку или удалите его';
+    return '';
+  }
+
+  const uploading = () => files.some((f) => f.status === 'wait' || f.status === 'load');
+
+  function renderSubmit() {
+    const total = files.reduce((s, f) => s + f.file.size, 0), sent = files.reduce((s, f) => s + f.sent, 0);
+    $('submit').textContent = !sending ? 'Отправить отзыв'
+      : uploading() ? 'Догружаю файлы… ' + Math.round(sent / total * 100) + '%' : 'Сохраняю…';
+    $('submit').disabled = sending;
+  }
+
+  function setSending(on) {
+    sending = on;
+    document.querySelectorAll('#form main button, #form main input, #form main textarea').forEach((e) => {
+      if (!e.classList.contains('item')) e.disabled = on;
+    });
+    renderSubmit();
+  }
+
+  function submit(ev) {
+    ev.preventDefault();
+    if (sending) return;
+    const p = problem();
+    $('err').textContent = p;
+    if (p) return;
+    setSending(true);
+    finishIfWaiting();
+  }
+
+  /** Срабатывает после нажатия «Отправить» и после каждого догруженного файла. */
+  async function finishIfWaiting() {
+    if (!sending || saving || uploading()) return;
+    const p = problem();
+    if (p) { setSending(false); $('err').textContent = p; return; }
+    saving = true;
+    renderSubmit();
+    let r;
+    try {
+      r = await again(() => api('saveReview', {
+        booking_id: sel.booking_id, publish_consent: consent, text: $('text').value.trim(),
+        media_ids: files.map((f) => f.mediaId), client_request_id: requestId
+      }));
+    } catch (e) {
+      setSending(false);
+      $('err').textContent = e.message;
+      return;
+    } finally {
+      saving = false;
+    }
+    // Карточку публикует сервер. Ждать не нужно: если не выйдет, он повторит сам.
+    api('postCard', { review_id: r.review_id }).catch(() => {});
+    if (tg && tg.disableClosingConfirmation) tg.disableClosingConfirmation();
+    if (tg && tg.HapticFeedback) { try { tg.HapticFeedback.notificationOccurred('success'); } catch (_) {} }
+    $('doneText').textContent = 'Номер записи ' + r.review_id + ', бронь #' + sel.booking_number + ' (' + sel.client_full_name + '). '
+      + (files.length ? 'Карточка с фото и видео появится в группе через минуту-другую.' : 'Карточка сейчас появится в группе.');
+    setSending(false);
+    show('done');
+    document.querySelector('#done h2').focus();
+  }
+
+  function reset() {
+    files.slice().forEach(removeFile);
+    sel = null; consent = null; requestId = newId();
+    $('text').value = ''; $('q').value = ''; $('err').textContent = '';
+    renderConsent();
+    load();
+  }
+
+  // ─── Запуск ───
+
+  $('q').oninput = renderBooking;
+  $('q').onkeydown = (e) => { if (e.key === 'Enter') e.preventDefault(); };
+  $('change').onclick = () => { sel = null; renderBooking(); };
+  $('yes').onclick = () => { consent = true; touched(); renderConsent(); };
+  $('no').onclick = () => { consent = false; touched(); renderConsent(); };
+  $('text').oninput = touched;
+  $('file').onchange = (e) => { addFiles([...e.target.files]); e.target.value = ''; };
+  $('form').onsubmit = submit;
+  $('retry').onclick = load;
+  $('again').onclick = reset;
+  $('close').onclick = () => tg.close();
+  $('close').hidden = !(tg && tg.initData);
+  $('demo').hidden = !demo;
+
+  if (tg && tg.initData) {
+    tg.ready();
+    tg.expand();
+    try { tg.setHeaderColor('#ffffff'); tg.setBackgroundColor('#f1f3f6'); } catch (_) {}
+  }
+  load();
+})();

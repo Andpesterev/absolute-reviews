@@ -1,0 +1,620 @@
+/**
+ * Отзывы Absolute: серверная часть Mini App (Google Apps Script).
+ *
+ * Секретов в этом файле нет. Они лежат в «Настройки проекта → Свойства скрипта»:
+ *   BOT_TOKEN      токен бота из BotFather (обязательно)
+ *   GROUP_CHAT_ID  ID группы; заполнит функция findGroup
+ *   FORM_LINK      ссылка вида https://t.me/<бот>/<app>
+ *   BOOKINGS_URL   адрес метода Юры; пока пусто, работает вымышленный список броней
+ *   BOOKINGS_KEY   ключ API Юры
+ *   SHEET_ID       ссылка на готовую таблицу; если пусто, setup создаст новую
+ *   MEDIA_FOLDER_ID  ссылка на папку Reviews media; если пусто, setup создаст новую
+ * Остальные свойства (временную папку, YURA_KEY) создаёт функция setup.
+ */
+
+const MB = 1024 * 1024;
+const MAX_FILE_BYTES = 30 * MB;
+const MAX_FILES = 10;
+const MAX_TEXT = 20000;
+const AUTH_MAX_AGE_SEC = 24 * 3600;
+const BOOKINGS_CACHE_SEC = 300;
+const CHUNK_MAX_BYTES = 8 * MB;         // кусок файла в одном запросе от формы
+const TG_PHOTO_MAX = 10 * MB;           // лимит Telegram на фото; больше — шлём документом
+const TG_REQUEST_MAX = 45 * MB;         // UrlFetch пропускает до 50 МБ за запрос, берём с запасом
+const TG_CARD_TEXT_MAX = 3000;          // лимит сообщения 4096 вместе с шапкой карточки
+const POST_TIME_BUDGET_MS = 4 * 60 * 1000;
+const POST_CLAIM_MS = 7 * 60 * 1000;    // дольше 6 минут скрипт не живёт
+const POST_MAX_ATTEMPTS = 12;
+
+const SHEET_NAME = 'Reviews';
+const COLUMNS = [
+  'review_id', 'created_at', 'booking_id', 'booking_number', 'client_full_name', 'destination',
+  'rep_name', 'rep_telegram_id', 'publish_consent', 'text', 'photo_files', 'video_files',
+  'group_message_id', 'status', 'imported_at', 'client_request_id', 'file_ids', 'hotel', 'dates'
+];
+
+// ───────────────────────── Вход: все запросы приходят сюда ─────────────────────────
+
+const FORM_ACTIONS = {
+  getMyBookings: getMyBookings_, startUpload: startUpload_, uploadChunk: uploadChunk_,
+  saveReview: saveReview_, postCard: postCard_
+};
+const YURA_ACTIONS = { listNew: listNew_, getFile: getFile_, markImported: markImported_ };
+
+function doPost(e) {
+  let result;
+  try {
+    let req;
+    try { req = JSON.parse(e.postData.contents); } catch (_) { throw fail_('validation_error', 'Запрос не в формате JSON'); }
+    if (Object.prototype.hasOwnProperty.call(FORM_ACTIONS, req.action)) {
+      result = FORM_ACTIONS[req.action](req, checkInitData_(req.initData));
+    } else if (Object.prototype.hasOwnProperty.call(YURA_ACTIONS, req.action)) {
+      const key = prop_('YURA_KEY');
+      if (!key || req.yura_key !== key) throw fail_('auth_invalid', 'Неверный ключ');
+      result = YURA_ACTIONS[req.action](req);
+    } else {
+      throw fail_('validation_error', 'Неизвестный action');
+    }
+    result.ok = true;
+  } catch (err) {
+    const known = typeof err.code === 'string';
+    if (!known) console.error(err && err.stack || err);
+    result = { ok: false, error: known
+      ? { code: err.code, message: err.message }
+      : { code: 'internal_error', message: 'Внутренняя ошибка. Попробуйте ещё раз' } };
+  }
+  return ContentService.createTextOutput(JSON.stringify(result)).setMimeType(ContentService.MimeType.JSON);
+}
+
+/** Если открыть адрес …/exec в браузере, видно, что сервер жив. */
+function doGet() {
+  return ContentService.createTextOutput('Сервер отзывов работает. Брони: ' + (prop_('BOOKINGS_URL') ? 'из базы' : 'тестовые'));
+}
+
+// ───────────────────────── Подпись Telegram ─────────────────────────
+
+function checkInitData_(initData) {
+  const token = prop_('BOT_TOKEN');
+  if (!token) throw new Error('Не заполнено свойство BOT_TOKEN');
+  const fields = {};
+  String(initData || '').split('&').forEach(function (pair) {
+    const i = pair.indexOf('=');
+    if (i > 0) {
+      try { fields[decodeURIComponent(pair.slice(0, i))] = decodeURIComponent(pair.slice(i + 1).replace(/\+/g, '%20')); } catch (_) {}
+    }
+  });
+  const hash = fields.hash;
+  delete fields.hash;
+  const checkString = Object.keys(fields).sort().map(function (k) { return k + '=' + fields[k]; }).join('\n');
+  const secret = Utilities.computeHmacSha256Signature(token, 'WebAppData');
+  const signature = Utilities.computeHmacSha256Signature(Utilities.newBlob(checkString).getBytes(), secret);
+  if (!hash || hex_(signature) !== hash) throw fail_('auth_invalid', 'Подпись Telegram не сошлась. Откройте форму заново из группы');
+  if (Date.now() / 1000 - Number(fields.auth_date || 0) > AUTH_MAX_AGE_SEC) {
+    throw fail_('auth_expired', 'Форма открыта слишком давно. Закройте её и откройте заново');
+  }
+  let user = null;
+  try { user = JSON.parse(fields.user); } catch (_) {}
+  if (!user || !user.id) throw fail_('auth_invalid', 'Telegram не передал пользователя');
+  return { id: String(user.id), name: [user.first_name, user.last_name].filter(String).join(' ') };
+}
+
+// ───────────────────────── Брони ─────────────────────────
+
+function getMyBookings_(req, user) {
+  const mine = bookingsOf_(user);
+  if (!mine.length) throw fail_('rep_not_found', 'У вас нет броней за последние 10 дней. Если это ошибка, напишите Андрею');
+  const pending = pendingBookingIds_(readRows_());
+  return {
+    rep: { name: mine[0].rep_name },
+    bookings: mine.map(function (b) {
+      return {
+        booking_id: b.booking_id, booking_number: b.booking_number, client_full_name: b.client_full_name,
+        destination: b.destination, hotel: b.hotel || '', date_from: b.date_from, date_to: b.date_to,
+        has_review: !!b.has_review || !!pending[String(b.booking_id)]
+      };
+    })
+  };
+}
+
+function bookingsOf_(user) {
+  const all = prop_('BOOKINGS_URL') ? loadBookings_() : testBookings_(user);
+  return all.filter(function (b) { return String(b.rep_telegram_id) === user.id; });
+}
+
+/** Список Юры, кэш 5 минут. Кэш Google хранит до 100 КБ в ячейке, поэтому сжимаем и режем. */
+function loadBookings_() {
+  const cache = CacheService.getScriptCache();
+  const count = Number(cache.get('bookings_n') || 0);
+  if (count) {
+    const keys = [];
+    for (let i = 0; i < count; i++) keys.push('bookings_' + i);
+    const parts = cache.getAll(keys);
+    if (keys.every(function (k) { return parts[k]; })) {
+      const zipped = Utilities.newBlob(Utilities.base64Decode(keys.map(function (k) { return parts[k]; }).join('')), 'application/x-gzip');
+      try { return JSON.parse(Utilities.ungzip(zipped).getDataAsString('UTF-8')); } catch (_) {}
+    }
+  }
+  let items;
+  try {
+    const res = UrlFetchApp.fetch(prop_('BOOKINGS_URL'), { headers: { 'X-API-Key': prop_('BOOKINGS_KEY') || '' }, muteHttpExceptions: true });
+    if (res.getResponseCode() !== 200) throw new Error('HTTP ' + res.getResponseCode());
+    items = JSON.parse(res.getContentText('UTF-8')).items;
+    if (!Array.isArray(items)) throw new Error('В ответе нет items');
+  } catch (err) {
+    console.error('Список броней не получен: ' + err);
+    throw fail_('upstream_error', 'Не удалось получить список броней. Попробуйте ещё раз через минуту');
+  }
+  const packed = Utilities.base64Encode(Utilities.gzip(Utilities.newBlob(JSON.stringify(items), 'application/json')).getBytes());
+  const values = {};
+  let n = 0;
+  for (let i = 0; i < packed.length; i += 90000) values['bookings_' + n++] = packed.slice(i, i + 90000);
+  values.bookings_n = String(n);
+  cache.putAll(values, BOOKINGS_CACHE_SEC);
+  return items;
+}
+
+/** Вымышленные брони в формате GET /bookings. Первые три достаются тому, кто открыл форму. */
+function testBookings_(user) {
+  const day = function (shift) { return Utilities.formatDate(new Date(Date.now() + shift * 86400000), tz_(), 'yyyy-MM-dd'); };
+  const row = function (id, num, client, dest, hotel, from, to, has, rep, repId) {
+    return { booking_id: id, booking_number: num, client_full_name: client, destination: dest, hotel: hotel,
+      date_from: day(from), date_to: day(to), rep_name: rep, rep_telegram_id: repId, has_review: has };
+  };
+  const me = user.name || 'Тестовый оператор';
+  return [
+    row(90001, 'TEST-10482', 'Тестов Игорь Петрович', 'Хургада', 'Sunrise Resort', -12, -5, false, me, user.id),
+    row(90002, 'TEST-10471', 'Примерова Анна Сергеевна', 'Анталья', 'Rixos Premium', -6, 1, false, me, user.id),
+    row(90003, 'TEST-10455', 'Образцов Дмитрий Андреевич', 'Мальдивы', '', -14, -4, true, me, user.id),
+    row(90004, 'TEST-10440', 'Чужой Клиент Другого Оператора', 'Дубай', 'Atlantis', -9, -2, false, 'Другой оператор', '1')
+  ];
+}
+
+// ───────────────────────── Загрузка файлов по кускам ─────────────────────────
+// Файл идёт кусками по несколько мегабайт: так видны проценты, а обрыв связи не заставляет начинать сначала.
+
+function startUpload_(req, user) {
+  const size = Number(req.size);
+  if (!(size > 0)) throw fail_('validation_error', 'Пустой файл');
+  if (size > MAX_FILE_BYTES) throw fail_('file_too_large', 'Файл больше 30 МБ');
+  const mime = mediaMime_(req.mime_type, req.file_name);
+  if (!mime) throw fail_('validation_error', 'Можно добавить только фото или видео');
+  const res = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id', {
+    method: 'post', contentType: 'application/json; charset=UTF-8', muteHttpExceptions: true,
+    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken(), 'X-Upload-Content-Type': mime, 'X-Upload-Content-Length': String(size) },
+    payload: JSON.stringify({
+      name: 'tmp_' + Utilities.getUuid() + '.' + extension_(req.file_name, mime), mimeType: mime,
+      parents: [need_('TEMP_FOLDER_ID')], appProperties: { tg_user: user.id }
+    })
+  });
+  const uri = header_(res, 'location');
+  if (res.getResponseCode() !== 200 || !uri) throw new Error('Drive не начал загрузку: ' + res.getResponseCode() + ' ' + res.getContentText());
+  const uploadId = Utilities.getUuid();
+  CacheService.getScriptCache().put('up_' + uploadId, JSON.stringify({ uri: uri, size: size, mime: mime, user: user.id }), 21600);
+  return { upload_id: uploadId };
+}
+
+/** С data_base64 дописывает кусок, без него отвечает, сколько байт уже принято (после обрыва связи). */
+function uploadChunk_(req, user) {
+  const cache = CacheService.getScriptCache();
+  const key = 'up_' + req.upload_id;
+  const saved = cache.get(key);
+  const up = saved && JSON.parse(saved);
+  if (!up || up.user !== user.id) throw fail_('upload_not_found', 'Загрузка устарела, добавьте файл ещё раз');
+  if (up.media_id) return { done: true, media_id: up.media_id, type: up.mime.split('/')[0] };
+
+  const options = { method: 'put', muteHttpExceptions: true, followRedirects: false, headers: {} };
+  if (req.data_base64) {
+    const offset = Number(req.offset);
+    const bytes = Utilities.base64Decode(req.data_base64);
+    if (!(offset >= 0) || bytes.length > CHUNK_MAX_BYTES || offset + bytes.length > up.size) throw fail_('validation_error', 'Неверный кусок файла');
+    options.headers['Content-Range'] = 'bytes ' + offset + '-' + (offset + bytes.length - 1) + '/' + up.size;
+    options.contentType = up.mime;
+    options.payload = bytes;
+  } else {
+    options.headers['Content-Range'] = 'bytes */' + up.size;
+  }
+  const res = UrlFetchApp.fetch(up.uri, options);
+  const code = res.getResponseCode();
+  if (code === 200 || code === 201) {
+    up.media_id = JSON.parse(res.getContentText()).id;
+    cache.put(key, JSON.stringify(up), 21600);
+    return { done: true, media_id: up.media_id, type: up.mime.split('/')[0] };
+  }
+  if (code === 308) {
+    const range = /-(\d+)$/.exec(header_(res, 'range') || '');
+    return { done: false, next_offset: range ? Number(range[1]) + 1 : 0 };
+  }
+  if (code === 404 || code === 410) throw fail_('upload_not_found', 'Загрузка устарела, добавьте файл ещё раз');
+  throw new Error('Drive: ' + code + ' ' + res.getContentText());
+}
+
+// ───────────────────────── Сохранение отзыва ─────────────────────────
+
+function saveReview_(req, user) {
+  const text = String(req.text || '').trim();
+  const ids = req.media_ids || [];
+  if (typeof req.publish_consent !== 'boolean') throw fail_('validation_error', 'Отметьте, разрешил ли клиент публикацию');
+  if (!text) throw fail_('validation_error', 'Добавьте текст отзыва');
+  if (text.length > MAX_TEXT) throw fail_('validation_error', 'Текст длиннее ' + MAX_TEXT + ' символов');
+  if (!Array.isArray(ids) || ids.length > MAX_FILES) throw fail_('validation_error', 'Не больше ' + MAX_FILES + ' файлов');
+  if (new Set(ids).size !== ids.length) throw fail_('validation_error', 'Один файл добавлен дважды');
+  if (!/^[\w-]{8,64}$/.test(req.client_request_id || '')) throw fail_('validation_error', 'Нет client_request_id');
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(45000)) throw fail_('busy', 'Сервер занят, нажмите «Отправить» ещё раз');
+  try {
+    const rows = readRows_();
+    const twin = rows.find(function (r) { return r.client_request_id === req.client_request_id && String(r.rep_telegram_id) === user.id; });
+    if (twin) return { review_id: twin.review_id };
+
+    const booking = bookingsOf_(user).find(function (b) { return String(b.booking_id) === String(req.booking_id); });
+    if (!booking) throw fail_('booking_not_owned', 'Эта бронь не ваша или уже выпала из списка');
+    if (booking.has_review || pendingBookingIds_(rows)[String(booking.booking_id)]) throw fail_('review_exists', 'По этой брони отзыв уже есть');
+
+    const now = new Date();
+    const prefix = booking.booking_id + '_' + Utilities.formatDate(now, tz_(), 'yyyyMMdd') + '_';
+    const files = checkMedia_(ids, user, rows).map(function (f, i) {
+      return { id: f.id, parents: f.parents, type: f.mimeType.split('/')[0], name: prefix + (i + 1) + '.' + extension_(f.name, f.mimeType) };
+    });
+    const folder = need_('MEDIA_FOLDER_ID');
+    files.forEach(function (f) {
+      const move = f.parents.indexOf(folder) < 0 ? { addParents: folder, removeParents: f.parents.join(',') } : {};
+      Drive.Files.update({ name: f.name }, f.id, null, move);
+    });
+
+    const number = Number(prop_('LAST_REVIEW_NO') || 1000) + 1;
+    PropertiesService.getScriptProperties().setProperty('LAST_REVIEW_NO', String(number));
+    const names = function (type) { return files.filter(function (f) { return f.type === type; }).map(function (f) { return f.name; }).join(', '); };
+    const row = {
+      review_id: 'R-' + number, created_at: Utilities.formatDate(now, tz_(), 'yyyy-MM-dd HH:mm'),
+      booking_id: booking.booking_id, booking_number: booking.booking_number, client_full_name: booking.client_full_name,
+      destination: booking.destination, rep_name: booking.rep_name, rep_telegram_id: user.id,
+      publish_consent: req.publish_consent ? 'Да' : 'Нет', text: text, photo_files: names('image'), video_files: names('video'),
+      status: 'new', client_request_id: req.client_request_id, file_ids: files.map(function (f) { return f.id; }).join(', '),
+      hotel: booking.hotel || '', dates: datesText_(booking.date_from, booking.date_to)
+    };
+    sheet_().appendRow(COLUMNS.map(function (c) { return asText_(row[c]); }));
+    SpreadsheetApp.flush();
+    return { review_id: row.review_id };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Файл должен быть загружен этим же оператором и не принадлежать другому отзыву. */
+function checkMedia_(ids, user, rows) {
+  const used = {};
+  rows.forEach(function (r) { split_(r.file_ids).forEach(function (id) { used[id] = true; }); });
+  const folders = [need_('TEMP_FOLDER_ID'), need_('MEDIA_FOLDER_ID')];
+  return ids.map(function (id) {
+    let f = null;
+    try { f = Drive.Files.get(String(id), { fields: 'id,name,mimeType,parents,appProperties,trashed' }); } catch (_) {}
+    const ok = f && !f.trashed && !used[f.id] && (f.appProperties || {}).tg_user === user.id &&
+      (f.parents || []).some(function (p) { return folders.indexOf(p) >= 0; });
+    if (!ok) throw fail_('media_not_found', 'Один из файлов не найден. Удалите его и добавьте снова');
+    return f;
+  });
+}
+
+// ───────────────────────── Карточка в группе ─────────────────────────
+
+/** Форма вызывает сразу после сохранения, чтобы оператор не ждал отправки видео. */
+function postCard_(req, user) {
+  const row = readRows_().find(function (r) { return r.review_id === req.review_id; });
+  if (!row || String(row.rep_telegram_id) !== user.id) throw fail_('validation_error', 'Отзыв не найден');
+  return { posted: publishRow_(row.review_id) };
+}
+
+/** Триггер раз в 10 минут: досылает карточки, которые не ушли сразу. */
+function retryCards() {
+  const started = Date.now();
+  readRows_().filter(function (r) { return r.review_id && !r.group_message_id && r.status === 'new'; }).forEach(function (r) {
+    if (Date.now() - started < 60000) {
+      try { publishRow_(r.review_id); } catch (err) { console.error(r.review_id + ': ' + err); }
+    }
+  });
+}
+
+function publishRow_(reviewId) {
+  const props = PropertiesService.getScriptProperties();
+  const key = 'post_' + reviewId;
+  const started = Date.now();
+  let state;
+  // «Бронируем» отправку, чтобы форма и триггер не послали одну карточку дважды.
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  let row;
+  try {
+    row = readRows_().find(function (r) { return r.review_id === reviewId; });
+    if (!row || row.group_message_id) return !!row;
+    state = JSON.parse(props.getProperty(key) || '{"sent":[],"failed":0,"first":0,"attempts":0,"busy":0}');
+    if (state.busy > started || state.attempts >= POST_MAX_ATTEMPTS) return false;
+    state.busy = started + POST_CLAIM_MS;
+    state.attempts++;
+    props.setProperty(key, JSON.stringify(state));
+  } finally {
+    lock.releaseLock();
+  }
+
+  const save = function () { props.setProperty(key, JSON.stringify(state)); };
+  try {
+    const done = function (batch, messageId, lost) {
+      batch.forEach(function (f) { state.sent.push(f.id); });
+      if (messageId && !state.first) state.first = messageId;
+      if (lost) state.failed++;
+      save();
+    };
+    const files = split_(row.file_ids).filter(function (id) { return state.sent.indexOf(id) < 0; }).map(function (id) {
+      const f = Drive.Files.get(id, { fields: 'id,name,mimeType,size' });
+      return { id: f.id, name: f.name, size: Number(f.size), kind: telegramKind_(f) };
+    });
+    batches_(files).forEach(function (batch) {
+      if (Date.now() - started > POST_TIME_BUDGET_MS) throw new Error('Не хватило времени, продолжит триггер');
+      sendBatch_(batch, done);
+    });
+    const card = telegram_('sendMessage', cardMessage_(row, state));
+    setCell_(reviewId, 'group_message_id', card.message_id);
+    props.deleteProperty(key);
+    return true;
+  } catch (err) {
+    state.busy = 0;
+    save();
+    throw err;
+  }
+}
+
+function telegramKind_(f) {
+  if (f.mimeType.indexOf('video/') === 0) return 'video';
+  return /^image\/(jpeg|png|webp)$/.test(f.mimeType) && Number(f.size) <= TG_PHOTO_MAX ? 'photo' : 'document';
+}
+
+/** Фото и видео собираем в альбомы до 10 штук и до 45 МБ, документы шлём по одному. */
+function batches_(files) {
+  const out = [];
+  let album = [], size = 0;
+  files.forEach(function (f) {
+    if (f.kind === 'document') { out.push([f]); return; }
+    if (album.length === 10 || (album.length && size + f.size > TG_REQUEST_MAX)) { out.push(album); album = []; size = 0; }
+    album.push(f);
+    size += f.size;
+  });
+  if (album.length) out.push(album);
+  return out;
+}
+
+function sendBatch_(batch, done) {
+  const chat = need_('GROUP_CHAT_ID');
+  const blob = function (f) { return DriveApp.getFileById(f.id).getBlob().setName(f.name); };
+  try {
+    let result;
+    if (batch.length > 1) {
+      const payload = { chat_id: chat, media: JSON.stringify(batch.map(function (f, i) { return { type: f.kind, media: 'attach://file' + i }; })) };
+      batch.forEach(function (f, i) { payload['file' + i] = blob(f); });
+      result = telegram_('sendMediaGroup', payload)[0];
+    } else {
+      const kind = batch[0].kind;
+      const payload = { chat_id: chat };
+      payload[kind] = blob(batch[0]);
+      result = telegram_('send' + kind.charAt(0).toUpperCase() + kind.slice(1), payload);
+    }
+    done(batch, result.message_id);
+  } catch (err) {
+    if (err.telegram !== 400 && err.telegram !== 413) throw err;
+    // Telegram не принял файл как фото или видео: пробуем обычным документом.
+    if (batch.length > 1 || batch[0].kind !== 'document') {
+      batch.forEach(function (f) { sendBatch_([{ id: f.id, name: f.name, size: f.size, kind: 'document' }], done); });
+    } else {
+      console.error('Файл ' + batch[0].name + ' не ушёл в группу: ' + err);
+      done(batch, 0, true);
+    }
+  }
+}
+
+function cardMessage_(row, state) {
+  let text = String(row.text);
+  if (text.length > TG_CARD_TEXT_MAX) text = text.slice(0, TG_CARD_TEXT_MAX) + '… (текст сокращён)';
+  const place = [row.hotel, row.destination].filter(String).join(', ');
+  const lines = [
+    '<b>Новый отзыв · #' + html_(row.booking_number) + '</b>',
+    'Клиент: ' + html_(row.client_full_name),
+    html_([place, row.dates].filter(String).join(' · ')),
+    row.publish_consent === 'Да' ? '✅ Публикация разрешена' : '⛔ Публикация не разрешена',
+    '<blockquote>' + html_(text) + '</blockquote>'
+  ];
+  if (state.failed) lines.push('Не удалось показать здесь файлов: ' + state.failed + '. Они сохранены на Drive.');
+  lines.push('Добавлено: ' + html_(row.rep_name) + ' · в таблице как ' + row.review_id);
+  const payload = { chat_id: need_('GROUP_CHAT_ID'), parse_mode: 'HTML', text: lines.join('\n') };
+  if (state.first) payload.reply_parameters = JSON.stringify({ message_id: state.first, allow_sending_without_reply: true });
+  return payload;
+}
+
+function telegram_(method, payload) {
+  const res = UrlFetchApp.fetch('https://api.telegram.org/bot' + need_('BOT_TOKEN') + '/' + method, { method: 'post', payload: payload || {}, muteHttpExceptions: true });
+  let body = {};
+  try { body = JSON.parse(res.getContentText()); } catch (_) {}
+  if (body.ok) return body.result;
+  const err = new Error('Telegram ' + method + ': ' + res.getResponseCode() + ' ' + (body.description || ''));
+  err.telegram = res.getResponseCode();
+  throw err;
+}
+
+// ───────────────────────── Методы для Юры ─────────────────────────
+
+function listNew_() {
+  return {
+    reviews: readRows_().filter(function (r) { return r.status === 'new'; }).map(function (r) {
+      const videos = split_(r.video_files);
+      const names = split_(r.photo_files).concat(videos);
+      const number = function (n) { return Number(/_(\d+)\.[^.]*$/.exec(n)[1]); };
+      names.sort(function (a, b) { return number(a) - number(b); });
+      const ids = split_(r.file_ids);
+      return {
+        review_id: r.review_id, created_at: r.created_at, booking_id: r.booking_id, booking_number: r.booking_number,
+        client_full_name: r.client_full_name, destination: r.destination, rep_name: r.rep_name,
+        rep_telegram_id: String(r.rep_telegram_id), publish_consent: r.publish_consent === 'Да', text: String(r.text),
+        files: ids.map(function (id, i) { return { file_id: id, name: names[i], type: videos.indexOf(names[i]) >= 0 ? 'video' : 'photo' }; })
+      };
+    })
+  };
+}
+
+function getFile_(req) {
+  const known = readRows_().some(function (r) { return r.status === 'new' && split_(r.file_ids).indexOf(String(req.file_id)) >= 0; });
+  if (!known) throw fail_('media_not_found', 'Файл не найден');
+  const blob = DriveApp.getFileById(req.file_id).getBlob();
+  return { name: blob.getName(), mime_type: blob.getContentType(), data_base64: Utilities.base64Encode(blob.getBytes()) };
+}
+
+function markImported_(req) {
+  if (!Array.isArray(req.review_ids)) throw fail_('validation_error', 'Нужен список review_ids');
+  const wanted = req.review_ids.map(String);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const done = [];
+    readRows_().forEach(function (r) {
+      if (wanted.indexOf(r.review_id) < 0) return;
+      if (r.status === 'new') {
+        // Сначала статус, потом файлы: сбой посередине оставит лишний файл, но не потеряет отзыв.
+        setCell_(r.review_id, 'status', 'imported');
+        setCell_(r.review_id, 'imported_at', Utilities.formatDate(new Date(), tz_(), 'yyyy-MM-dd HH:mm'));
+        PropertiesService.getScriptProperties().deleteProperty('post_' + r.review_id);
+        split_(r.file_ids).forEach(function (id) {
+          try { DriveApp.getFileById(id).setTrashed(true); } catch (err) { console.error('Не удалён ' + id + ': ' + err); }
+        });
+      }
+      done.push(r.review_id);
+    });
+    return { imported: done };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ───────────────────────── Запускать вручную из редактора ─────────────────────────
+
+/** Шаг 1. Готовит таблицу, папки, ключ для Юры и расписание. Повторный запуск безопасен. */
+function setup() {
+  const props = PropertiesService.getScriptProperties();
+  // SHEET_ID можно заполнить заранее ссылкой на свою таблицу, иначе создастся новая.
+  const link = prop_('SHEET_ID');
+  const book = link ? SpreadsheetApp.openById((/\/d\/([\w-]+)/.exec(link) || [0, link.trim()])[1]) : SpreadsheetApp.create('Absolute Отзывы');
+  props.setProperty('SHEET_ID', book.getId());
+  const sheet = book.getSheetByName(SHEET_NAME) || book.insertSheet(SHEET_NAME);
+  if (!sheet.getLastRow()) {
+    sheet.appendRow(COLUMNS);
+    sheet.setFrozenRows(1);
+  } else if (sheet.getDataRange().getValues()[0].slice(0, COLUMNS.length).join() !== COLUMNS.join()) {
+    throw new Error('На листе Reviews другие заголовки. Переименуйте этот лист и запустите setup ещё раз: нужный лист создастся сам');
+  }
+  const folder = prop_('MEDIA_FOLDER_ID');
+  props.setProperty('MEDIA_FOLDER_ID', folder ? (/folders\/([\w-]+)/.exec(folder) || [0, folder.trim()])[1] : DriveApp.createFolder('Reviews media').getId());
+  if (!prop_('TEMP_FOLDER_ID')) props.setProperty('TEMP_FOLDER_ID', DriveApp.createFolder('Reviews media (временные)').getId());
+  if (!prop_('YURA_KEY')) props.setProperty('YURA_KEY', (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, ''));
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (['retryCards', 'cleanTemp'].indexOf(t.getHandlerFunction()) >= 0) ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('retryCards').timeBased().everyMinutes(10).create();
+  ScriptApp.newTrigger('cleanTemp').timeBased().everyDays(1).atHour(4).create();
+  console.log('Готово. Таблица: ' + SpreadsheetApp.openById(prop_('SHEET_ID')).getUrl());
+}
+
+/** Шаг 2. Находит группу, куда добавили бота, и запоминает её. */
+function findGroup() {
+  const groups = {};
+  telegram_('getUpdates', { allowed_updates: JSON.stringify(['message', 'my_chat_member']) }).forEach(function (u) {
+    const chat = (u.message || u.my_chat_member || {}).chat;
+    if (chat && /group/.test(chat.type)) groups[chat.id] = chat.title;
+  });
+  const ids = Object.keys(groups);
+  ids.forEach(function (id) { console.log(groups[id] + ' → ' + id); });
+  if (ids.length === 1) {
+    PropertiesService.getScriptProperties().setProperty('GROUP_CHAT_ID', ids[0]);
+    console.log('Группа сохранена в GROUP_CHAT_ID');
+  } else {
+    console.log(ids.length ? 'Групп несколько: впишите нужный номер в свойство GROUP_CHAT_ID' : 'Группа не найдена: напишите в ней /start@имя_бота и запустите ещё раз');
+  }
+}
+
+/** Шаг 3. Сообщение с кнопкой «Добавить отзыв». Его нужно закрепить в группе. */
+function sendFormButton() {
+  telegram_('sendMessage', {
+    chat_id: need_('GROUP_CHAT_ID'),
+    text: 'Коллеги, отзывы теперь добавляем через форму: бронь и ФИО подставятся сами, фото и видео загружаются прямо с телефона.',
+    reply_markup: JSON.stringify({ inline_keyboard: [[{ text: 'Добавить отзыв', url: need_('FORM_LINK') }]] })
+  });
+}
+
+/** Ночной триггер: убирает файлы, отзыв с которыми так и не отправили. */
+function cleanTemp() {
+  const files = DriveApp.getFolderById(need_('TEMP_FOLDER_ID')).getFiles();
+  while (files.hasNext()) {
+    const f = files.next();
+    if (Date.now() - f.getDateCreated().getTime() > 86400000) f.setTrashed(true);
+  }
+}
+
+// ───────────────────────── Мелкие помощники ─────────────────────────
+
+function fail_(code, message) { const e = new Error(message); e.code = code; return e; }
+function prop_(name) { return PropertiesService.getScriptProperties().getProperty(name); }
+function need_(name) { const v = prop_(name); if (!v) throw new Error('Не заполнено свойство ' + name); return v; }
+function tz_() { return Session.getScriptTimeZone(); }
+function hex_(bytes) { return bytes.map(function (b) { return ((b + 256) % 256).toString(16).padStart(2, '0'); }).join(''); }
+function html_(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+function split_(s) { return String(s || '').split(',').map(function (x) { return x.trim(); }).filter(String); }
+/** Апостроф говорит таблице «это текст»: отзыв, начатый со знака «=», не станет формулой. */
+function asText_(v) { return typeof v === 'number' ? v : v ? "'" + v : ''; }
+
+function header_(res, name) {
+  const headers = res.getHeaders();
+  const key = Object.keys(headers).find(function (k) { return k.toLowerCase() === name; });
+  return key && String(headers[key]);
+}
+
+function sheet_() { return SpreadsheetApp.openById(need_('SHEET_ID')).getSheetByName(SHEET_NAME); }
+
+function readRows_() {
+  const values = sheet_().getDataRange().getValues();
+  const head = values[0];
+  return values.slice(1).map(function (v, i) {
+    const row = { _row: i + 2 };
+    head.forEach(function (name, c) { row[name] = v[c]; });
+    return row;
+  });
+}
+
+function setCell_(reviewId, column, value) {
+  const row = readRows_().find(function (r) { return r.review_id === reviewId; });
+  if (row) sheet_().getRange(row._row, COLUMNS.indexOf(column) + 1).setValue(asText_(value));
+}
+
+function pendingBookingIds_(rows) {
+  const out = {};
+  rows.forEach(function (r) { if (r.status === 'new') out[String(r.booking_id)] = true; });
+  return out;
+}
+
+const EXT_BY_MIME = {
+  'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/heic': 'heic', 'image/heif': 'heif', 'image/gif': 'gif',
+  'video/mp4': 'mp4', 'video/quicktime': 'mov', 'video/webm': 'webm', 'video/3gpp': '3gp', 'video/x-matroska': 'mkv'
+};
+
+function mediaMime_(mime, name) {
+  const clean = String(mime || '').toLowerCase().split(';')[0];
+  if (/^(image|video)\/[\w.+-]+$/.test(clean)) return clean === 'image/svg+xml' ? null : clean;
+  const ext = (/\.(\w+)$/.exec(String(name || '').toLowerCase()) || [])[1];
+  if (ext === 'jpeg') return 'image/jpeg';
+  return !clean && Object.keys(EXT_BY_MIME).find(function (m) { return EXT_BY_MIME[m] === ext; }) || null;
+}
+
+function extension_(name, mime) {
+  const ext = (/\.([a-z0-9]{2,5})$/.exec(String(name || '').toLowerCase()) || [])[1];
+  return EXT_BY_MIME[mime] || ext || 'bin';
+}
+
+function datesText_(from, to) {
+  const months = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+  const a = String(from).split('-').map(Number), b = String(to).split('-').map(Number);
+  return a[2] + (a[1] === b[1] ? '' : ' ' + months[a[1] - 1]) + '–' + b[2] + ' ' + months[b[1] - 1];
+}

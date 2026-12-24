@@ -1,0 +1,132 @@
+const test = require('node:test'), assert = require('node:assert/strict'), make = require('./fake-google');
+const MB = 1024 * 1024, ME = { id: 5123456789, first_name: 'Мария', last_name: 'К+ & ё' };
+function world() { const w = make(); w.props.BOT_TOKEN = '1:abc'; w.props.GROUP_CHAT_ID = '-100'; w.gs.setup(); w.me = w.initData(ME); return w; }
+function upload(w, size, mime, name, init = w.me) {
+  const s = w.call({ action: 'startUpload', initData: init, size, mime_type: mime, file_name: name });
+  if (!s.ok) return s;
+  let off = 0, r;
+  do { const n = Math.min(3 * MB, size - off); r = w.call({ action: 'uploadChunk', initData: init, upload_id: s.upload_id, offset: off, data_base64: Buffer.alloc(n, 7).toString('base64') }); assert.ok(r.ok, JSON.stringify(r)); off = r.next_offset; } while (!r.done);
+  return r;
+}
+const review = (w, o) => ({ action: 'saveReview', initData: w.me, booking_id: 90001, publish_consent: true, text: 'Отлично', media_ids: [], client_request_id: 'req-00000001', ...o });
+const code = (r) => r.error && r.error.code;
+
+test('подпись Telegram: верная, чужая, старая, пустая', () => {
+  const w = world();
+  assert.equal(w.call({ action: 'getMyBookings', initData: w.me }).ok, true);
+  assert.equal(code(w.call({ action: 'getMyBookings', initData: w.initData(ME, { token: 'чужой' }) })), 'auth_invalid');
+  assert.equal(code(w.call({ action: 'getMyBookings', initData: w.me.replace('5123456789', '5123456780') })), 'auth_invalid');
+  assert.equal(code(w.call({ action: 'getMyBookings', initData: w.initData(ME, { age: 90000 }) })), 'auth_expired');
+  assert.equal(code(w.call({ action: 'getMyBookings' })), 'auth_invalid');
+  assert.equal(code(w.call({ action: 'toString', initData: w.me })), 'validation_error');
+});
+
+test('оператор видит только свои брони, лишних полей нет', () => {
+  const w = world(), r = w.call({ action: 'getMyBookings', initData: w.me });
+  assert.deepEqual(r.bookings.map((b) => b.booking_id), [90001, 90002, 90003]);
+  assert.ok(!('rep_telegram_id' in r.bookings[0]));
+});
+
+test('список Юры: большой список, кэш, сбой', () => {
+  const w = world(); let hits = 0, code200 = true;
+  w.props.BOOKINGS_URL = 'https://yura/bookings'; w.props.BOOKINGS_KEY = 'K';
+  const items = Array.from({ length: 4000 }, (_, i) => ({ booking_id: i, booking_number: 'AV-' + i + require('crypto').randomBytes(40).toString('hex'), client_full_name: 'Ёж ' + i, destination: 'Х', hotel: null, date_from: '2026-12-12', date_to: '2026-12-19', rep_name: 'М', rep_telegram_id: i === 7 ? '5123456789' : '9' + i, has_review: false }));
+  w.bookings = (u, o) => { hits++; assert.equal(o.headers['X-API-Key'], 'K'); return { getResponseCode: () => code200 ? 200 : 500, getContentText: () => JSON.stringify({ items }) }; };
+  for (let i = 0; i < 2; i++) { const r = w.call({ action: 'getMyBookings', initData: w.me }); assert.equal(r.bookings.length, 1); assert.equal(r.bookings[0].client_full_name, 'Ёж 7'); }
+  assert.equal(hits, 1);
+  assert.equal(code(w.call({ action: 'getMyBookings', initData: w.initData({ id: 3 }) })), 'rep_not_found');
+  w.cache = {}; code200 = false;
+  assert.equal(code(w.call({ action: 'getMyBookings', initData: w.me })), 'upstream_error');
+});
+
+test('полный путь: файлы, строка, карточка', () => {
+  const w = world();
+  const a = upload(w, 2 * MB, 'image/jpeg', 'a.JPG'), b = upload(w, 29 * MB, 'video/quicktime', 'b.MOV'), c = upload(w, 1000, 'image/heic', 'c.heic');
+  assert.equal(b.type, 'video');
+  const r = w.call(review(w, { media_ids: [a.media_id, b.media_id, c.media_id], text: '=1+1 <b>&', publish_consent: false }));
+  assert.equal(r.review_id, 'R-1001');
+  assert.equal(w.call(review(w)).review_id, 'R-1001');           // повтор с тем же client_request_id
+  assert.equal(code(w.call(review(w, { client_request_id: 'req-00000002' }))), 'review_exists');
+  const row = w.rows()[0], d = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  assert.equal(w.rows().length, 1);
+  assert.equal(row.photo_files, `90001_${d}_1.jpg, 90001_${d}_3.heic`); assert.equal(row.video_files, `90001_${d}_2.mov`);
+  assert.equal(row.text, '=1+1 <b>&'); assert.equal(row.publish_consent, 'Нет'); assert.equal(row.rep_telegram_id, '5123456789'); assert.equal(row.status, 'new');
+  assert.equal(w.files[a.media_id].parents[0], w.props.MEDIA_FOLDER_ID);
+  assert.equal(w.call({ action: 'postCard', initData: w.me, review_id: 'R-1001' }).posted, true);
+  assert.equal(w.call({ action: 'postCard', initData: w.me, review_id: 'R-1001' }).posted, true);
+  w.gs.retryCards();
+  assert.deepEqual(w.tg.map((t) => t.method), ['sendDocument', 'sendMediaGroup', 'sendMessage']);
+  const card = w.tg[2];
+  assert.match(card.text, /Публикация не разрешена/); assert.match(card.text, /=1\+1 &lt;b&gt;&amp;/); assert.ok(!card.reply_markup); assert.ok(JSON.parse(card.reply_parameters).message_id);
+  assert.ok(w.rows()[0].group_message_id > 0);
+  assert.equal(code(w.call({ action: 'postCard', initData: w.initData({ id: 9 }), review_id: 'R-1001' })), 'validation_error');
+});
+
+test('10 файлов по 30 МБ уходят частями меньше 50 МБ', () => {
+  const w = world(), ids = Array.from({ length: 10 }, (_, i) => upload(w, 30 * MB, 'video/mp4', i + '.mp4').media_id);
+  w.call(review(w, { media_ids: ids }));
+  assert.equal(w.call({ action: 'postCard', initData: w.me, review_id: 'R-1001' }).posted, true);
+  assert.equal(w.tg.length, 11);
+  assert.equal(code(w.call(review(w, { booking_id: 90002, client_request_id: 'req-00000003', media_ids: [...ids, 'x'] }))), 'validation_error');
+});
+
+test('сбой Telegram: продолжает с места остановки, дублей нет; брак уходит документом', () => {
+  const w = world(), ids = [1, 2].map((i) => upload(w, 30 * MB, 'video/mp4', i + '.mp4').media_id);
+  w.call(review(w, { media_ids: ids, text: 'я'.repeat(9000) }));
+  let n = 0; w.tgFail = (m) => m === 'sendVideo' && ++n > 1 ? [500, 'down'] : null;
+  assert.equal(code(w.call({ action: 'postCard', initData: w.me, review_id: 'R-1001' })), 'internal_error');
+  assert.equal(w.rows()[0].group_message_id, '');
+  w.tgFail = (m) => m === 'sendVideo' ? [400, 'wrong file'] : null;
+  w.gs.retryCards();
+  assert.equal(w.tg.filter((t) => t.method !== 'sendMessage').length, 2);
+  assert.ok(w.rows()[0].group_message_id > 0);
+  assert.equal(Object.keys(w.props).some((k) => k.startsWith('post_')), false);
+});
+
+test('проверки saveReview и файлов', () => {
+  const w = world(), v = (o) => code(w.call(review(w, o)));
+  assert.equal(v({ publish_consent: undefined }), 'validation_error');
+  assert.equal(v({ text: '  ' }), 'validation_error');
+  assert.equal(v({ booking_id: 90004 }), 'booking_not_owned');
+  assert.equal(v({ booking_id: 90003 }), 'review_exists');
+  assert.equal(v({ media_ids: ['нет'] }), 'media_not_found');
+  const foreign = upload(w, 10, 'image/png', 'x.png', w.initData({ id: 77, first_name: 'Х' }));
+  assert.equal(v({ media_ids: [foreign.media_id] }), 'media_not_found');
+  assert.equal(code(upload(w, 30 * MB + 1, 'video/mp4', 'a.mp4')), 'file_too_large');
+  assert.equal(code(upload(w, 5, 'text/html', 'a.html')), 'validation_error');
+  assert.equal(w.rows().length, 0);
+});
+
+test('обрыв посреди файла: сервер говорит, сколько принято', () => {
+  const w = world(), s = w.call({ action: 'startUpload', initData: w.me, size: 4 * MB, mime_type: '', file_name: 'a.mov' });
+  const ask = () => w.call({ action: 'uploadChunk', initData: w.me, upload_id: s.upload_id });
+  assert.equal(ask().next_offset, 0);
+  w.call({ action: 'uploadChunk', initData: w.me, upload_id: s.upload_id, offset: 0, data_base64: Buffer.alloc(3 * MB).toString('base64') });
+  assert.equal(ask().next_offset, 3 * MB);
+  assert.equal(code(w.call({ action: 'uploadChunk', initData: w.initData({ id: 2 }), upload_id: s.upload_id })), 'upload_not_found');
+});
+
+test('Юра: ключ, забор, файлы удаляются, бронь снова свободна', () => {
+  const w = world(), y = w.props.YURA_KEY, m = upload(w, 100, 'video/mp4', 'a.mp4').media_id, p = upload(w, 50, 'image/png', 'b.png').media_id;
+  w.call(review(w, { media_ids: [m, p] }));
+  assert.equal(code(w.call({ action: 'listNew' })), 'auth_invalid');
+  const [r] = w.call({ action: 'listNew', yura_key: y }).reviews;
+  assert.deepEqual(r.files.map((f) => [f.file_id, f.type]), [[m, 'video'], [p, 'photo']]); assert.match(r.files[0].name, /_1\.mp4$/); assert.equal(r.publish_consent, true);
+  assert.equal(Buffer.from(w.call({ action: 'getFile', yura_key: y, file_id: m }).data_base64, 'base64').length, 100);
+  assert.equal(code(w.call({ action: 'getFile', yura_key: y, file_id: 'BOOK' })), 'media_not_found');
+  for (let i = 0; i < 2; i++) assert.deepEqual(w.call({ action: 'markImported', yura_key: y, review_ids: ['R-1001', 'R-9'] }).imported, ['R-1001']);
+  assert.ok(w.files[m].trashed && w.files[p].trashed); assert.equal(w.rows()[0].status, 'imported');
+  assert.equal(w.call({ action: 'listNew', yura_key: y }).reviews.length, 0);
+});
+
+test('setup: своя таблица по ссылке, повторный запуск, группа, кнопка, чистка', () => {
+  const w = make(); w.props.BOT_TOKEN = 't'; w.props.SHEET_ID = 'https://docs.google.com/spreadsheets/d/BOOK/edit?gid=0#gid=0';
+  w.props.MEDIA_FOLDER_ID = 'https://drive.google.com/drive/folders/AbC_1-2?usp=sharing'; w.gs.setup(); const key = w.props.YURA_KEY; w.gs.setup();
+  assert.equal(w.props.SHEET_ID, 'BOOK'); assert.equal(w.props.MEDIA_FOLDER_ID, 'AbC_1-2'); assert.ok(!w.props._created); assert.equal(w.props.YURA_KEY, key); assert.equal(w.triggers.length, 2); assert.equal(w.sheet.length, 1);
+  w.updates = [{ my_chat_member: { chat: { id: -1005, type: 'supergroup', title: 'Тест' } } }];
+  w.gs.findGroup(); assert.equal(w.props.GROUP_CHAT_ID, '-1005');
+  w.props.FORM_LINK = 'https://t.me/b/a'; w.gs.sendFormButton(); assert.match(w.tg[0].reply_markup, /t\.me\/b\/a/);
+  w.me = w.initData(ME); const m = upload(w, 5, 'image/png', 'b.png').media_id; w.gs.cleanTemp(); assert.ok(!w.files[m].trashed);
+  w.files[m].created = new Date(0); w.gs.cleanTemp(); assert.ok(w.files[m].trashed);
+  w.sheet[0][0] = 'другое'; assert.throws(() => w.gs.setup(), /другие заголовки/);
+});

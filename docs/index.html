@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Отзыв клиента</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+<header>
+  <h1>Отзыв клиента</h1>
+  <p id="rep"></p>
+</header>
+
+<p id="demo" class="demo" hidden>Демо-режим: брони вымышленные, ничего не сохраняется</p>
+
+<main id="notice" class="center">
+  <p id="noticeText">Загружаю ваши брони…</p>
+  <button id="retry" class="plain" hidden>Повторить</button>
+</main>
+
+<form id="form" hidden novalidate>
+  <main>
+    <section aria-labelledby="h1">
+      <h2 id="h1">1. Бронь</h2>
+      <div id="picker">
+        <label for="q">Поиск по номеру или фамилии клиента</label>
+        <input id="q" type="search" autocomplete="off" placeholder="например, 10482 или Иванов">
+        <p class="hint">Ваши брони за последние 10 дней</p>
+        <div id="list"></div>
+      </div>
+      <div id="picked" hidden>
+        <div class="booking">
+          <small>Заполнено из базы</small>
+          <strong id="pName"></strong>
+          <span id="pNumber"></span>
+          <span id="pPlace"></span>
+        </div>
+        <button type="button" id="change" class="link">Выбрать другую бронь</button>
+      </div>
+    </section>
+
+    <section aria-labelledby="h2">
+      <h2 id="h2">2. Разрешение на публикацию</h2>
+      <div class="consent">
+        <button type="button" id="yes" aria-pressed="false">Клиент разрешил</button>
+        <button type="button" id="no" aria-pressed="false">Не разрешил</button>
+      </div>
+    </section>
+
+    <section>
+      <h2><label for="text">3. Текст отзыва</label></h2>
+      <textarea id="text" rows="5" maxlength="20000" placeholder="Вставьте или наберите отзыв клиента"></textarea>
+    </section>
+
+    <section aria-labelledby="h4">
+      <h2 id="h4">4. Фото и видео</h2>
+      <div id="tiles">
+        <label id="add" class="add">+ Добавить<input id="file" type="file" accept="image/*,video/*" multiple></label>
+      </div>
+      <p class="hint">До 10 файлов, каждый до 30 МБ. Загрузка идёт сразу, можно заполнять дальше.</p>
+      <p id="fileErr" class="err" role="alert"></p>
+    </section>
+  </main>
+  <footer>
+    <p id="err" class="err" role="alert"></p>
+    <button id="submit" class="main">Отправить отзыв</button>
+  </footer>
+</form>
+
+<main id="done" class="center" hidden>
+  <div class="tick"><svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg></div>
+  <h2 class="big" tabindex="-1">Отзыв сохранён</h2>
+  <p id="doneText"></p>
+  <button id="again" class="plain">Новый отзыв</button>
+  <button id="close" class="link">Закрыть</button>
+</main>
+
+<script src="config.js"></script>
+<script src="demo.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
