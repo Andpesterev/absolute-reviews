@@ -34,7 +34,7 @@ test('список Юры: большой список, кэш, сбой', () =>
   w.bookings = (u, o) => { hits++; assert.equal(o.headers['X-API-Key'], 'K'); return { getResponseCode: () => code200 ? 200 : 500, getContentText: () => JSON.stringify({ items }) }; };
   for (let i = 0; i < 2; i++) { const r = w.call({ action: 'getMyBookings', initData: w.me }); assert.equal(r.bookings.length, 1); assert.equal(r.bookings[0].client_full_name, 'Ёж 7'); }
   assert.equal(hits, 1);
-  assert.equal(code(w.call({ action: 'getMyBookings', initData: w.initData({ id: 3 }) })), 'rep_not_found');
+  assert.deepEqual(w.call({ action: 'getMyBookings', initData: w.initData({ id: 3 }) }), { rep: { name: '' }, accepts_large: true, accepts_manual: true, bookings: [], ok: true });
   w.cache = {}; code200 = false;
   assert.equal(code(w.call({ action: 'getMyBookings', initData: w.me })), 'upstream_error');
 });
@@ -172,4 +172,47 @@ test('обновление с прошлой версии: новые колон
   w.gs.checkGroup(); w.calls = []; w.gs.findPeople(); assert.ok(w.calls.some((c) => c.log === 'Андрей → 11'));
   assert.equal(w.props.GROUP_CHAT_ID, '-1007');
   w.props.NOTIFY_IDS = '11'; w.tg = []; w.gs.testNotify(); assert.equal(w.tg[0].chat_id, '11');
+});
+
+test('неизвестный человек: ручной отзыв, личные карточки с файлами, в группу и Юре только после проверки', () => {
+  const w = world(), items = [{ booking_id: 5, booking_number: 'AV-5', client_full_name: 'К', destination: 'Х', date_from: '2026-12-12', date_to: '2026-12-19', rep_name: 'М', rep_telegram_id: '8', has_review: false }];
+  w.props.BOOKINGS_URL = 'https://yura/b'; w.bookings = () => ({ getResponseCode: () => 200, getContentText: () => JSON.stringify({ items }) });
+  w.props.NOTIFY_IDS = '11,22'; w.me = w.initData({ ...ME, username: 'masha' });
+  const f = upload(w, 100, 'image/png', 'a.png').media_id;
+  const send = (manual, o) => w.call(review(w, { booking_id: undefined, manual, ...o }));
+  assert.equal(code(send({ booking_number: 'AV 77/1' })), 'validation_error');
+  assert.equal(code(send({ rep_name: 'Маша <К>', booking_number: ' # ' })), 'validation_error');
+  assert.equal(code(send({ rep_name: 'Маша', booking_number: '1' }, { large_files: [{ name: 'a', size: 40 * MB }] })), 'file_too_large');
+  const r = send({ rep_name: 'Маша <К>', booking_number: '# AV 77/1' }, { media_ids: [f] });
+  assert.equal(r.manual, true); assert.equal(send({ rep_name: 'x', booking_number: 'y' }).review_id, r.review_id);
+  assert.equal(code(send({ rep_name: 'Маша', booking_number: 'av77/1' }, { client_request_id: 'req-00000009' })), 'review_exists');
+  const row = w.rows()[0];
+  assert.equal(row.status, 'не опознан'); assert.equal(row.booking_id, ''); assert.equal(row.rep_telegram_id, '5123456789'); assert.match(row.photo_files, /^AV-77-1_\d{8}_1\.png$/);
+
+  w.tgFail = (m, p) => String(p.chat_id) === '22' ? [403, 'no start'] : null;
+  assert.equal(w.call({ action: 'postCard', initData: w.me, review_id: r.review_id }).posted, false);
+  assert.deepEqual(w.tg.map((t) => [t.method, t.chat_id]), [['sendMessage', '11'], ['sendPhoto', '11']]);
+  assert.match(w.tg[0].text, /Назвался: Маша &lt;К&gt;/); assert.match(w.tg[0].text, /@masha/); assert.match(w.tg[0].text, /<code>5123456789<\/code>/);
+  w.tgFail = null; w.tg = []; w.gs.retryCards(); w.gs.retryCards();
+  assert.deepEqual(w.tg.map((t) => [t.method, t.chat_id]), [['sendMessage', '22'], ['sendPhoto', '22']]);
+  assert.equal(Object.keys(w.props).filter((k) => k.startsWith('manual_')).length, 0);
+  const list = () => w.call({ action: 'listNew', yura_key: w.props.YURA_KEY }).reviews;
+  assert.equal(list().length, 0);
+  const head = w.sheet[0]; w.sheet[1][head.indexOf('booking_id')] = 77; w.sheet[1][head.indexOf('status')] = 'new';
+  w.tg = []; w.gs.retryCards();
+  assert.deepEqual(w.tg.map((t) => [t.method, t.chat_id]), [['sendPhoto', '-100'], ['sendMessage', '-100']]);
+  assert.ok(!/Клиент:/.test(w.tg[1].text)); assert.equal(list()[0].booking_id, 77); assert.equal(list()[0].files.length, 1);
+});
+
+test('известный оператор: брони нет в списке; номер из списка узнаём сами', () => {
+  const w = world(); w.props.NOTIFY_IDS = '11';
+  const send = (booking_number, id) => w.call(review(w, { booking_id: undefined, manual: { rep_name: 'Другое имя', booking_number }, client_request_id: 'req-0000000' + id }));
+  assert.equal(send('OLD-1', 1).manual, true);
+  assert.equal(w.rows()[0].status, 'бронь не из списка'); assert.equal(w.rows()[0].rep_name, 'Мария К+ & ё');
+  w.call({ action: 'postCard', initData: w.me, review_id: 'R-1001' });
+  assert.match(w.tg[0].text, /не нашёл эту бронь/); assert.ok(w.tg.every((t) => t.chat_id === '11'));
+  assert.equal(send('test-10482', 2).manual, false); assert.equal(w.rows()[1].booking_id, 90001); assert.equal(w.rows()[1].status, 'new');
+  assert.equal(code(send('TEST-10455', 3)), 'review_exists');
+  for (let i = 0; i < 29; i++) assert.ok(w.call(review(w, { manual: { booking_number: 'X' + i }, client_request_id: 'many-0000' + i })).ok);
+  assert.equal(code(send('X99', 4)), 'validation_error');
 });

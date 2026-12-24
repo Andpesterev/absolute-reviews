@@ -9,7 +9,7 @@
   const tg = window.Telegram && window.Telegram.WebApp;
   const demo = !window.API_URL;
 
-  let bookings = [], sel = null, consent = null, files = [], sending = false, saving = false, requestId = newId(), acceptsLarge = demo;
+  let bookings = [], sel = null, consent = null, files = [], sending = false, saving = false, requestId = newId(), acceptsLarge = demo, manual = false;
 
   // ─── Связь с сервером ───
 
@@ -58,6 +58,10 @@
       bookings = r.bookings;
       acceptsLarge = demo || !!r.accepts_large;
       $('rep').textContent = r.rep.name;
+      $('toManual').hidden = !r.accepts_manual;
+      // Человека нет в базе или у него нет свежих броней: сразу просим заполнить вручную
+      if (!bookings.length && !r.accepts_manual) throw new Error('У вас нет броней за последние 10 дней. Если это ошибка, напишите в группу «Absolute Отзывы»');
+      manual = !bookings.length;
       renderBooking();
       show('form');
     } catch (e) {
@@ -83,8 +87,18 @@
   }
 
   function renderBooking() {
-    $('picker').hidden = !!sel;
-    $('picked').hidden = !sel;
+    $('picker').hidden = !!sel || manual;
+    $('picked').hidden = !sel || manual;
+    $('manual').hidden = !manual;
+    if (manual) {
+      const known = bookings.length > 0;
+      $('mNameBox').hidden = known;
+      $('toList').hidden = !known;
+      $('manualHint').textContent = known
+        ? 'Напишите номер брони. Мы проверим её вручную.'
+        : 'Мы не нашли ваших броней за последние 10 дней. Напишите, кто вы и какая это бронь, мы проверим вручную.';
+      return;
+    }
     if (sel) {
       $('pName').textContent = sel.client_full_name;
       $('pNumber').textContent = 'Бронь #' + sel.booking_number + ' · ' + dates(sel);
@@ -104,6 +118,14 @@
       return item;
     }));
     if (!found.length) $('list').append(el('p', 'hint', 'Ничего не найдено. Проверьте номер брони.'));
+  }
+
+  function setManual(on) {
+    manual = on;
+    touched();
+    renderBooking();
+    renderLarge();
+    $(on ? 'mNumber' : 'q').focus();
   }
 
   function renderConsent() {
@@ -129,7 +151,7 @@
       if (!isMedia(file)) { problems.push('«' + file.name + '» не фото и не видео.'); continue; }
       if (!file.size) { problems.push('«' + file.name + '» пустой.'); continue; }
       const large = file.size > MAX_FILE;
-      if (large && !acceptsLarge) { problems.push('«' + file.name + '» весит ' + mb(file.size) + ', а можно до 30 МБ. Обрежьте видео или снизьте качество.'); continue; }
+      if (large && (!acceptsLarge || manual)) { problems.push('«' + file.name + '» весит ' + mb(file.size) + ', а можно до 30 МБ. Обрежьте видео или снизьте качество.'); continue; }
       if (files.length >= MAX_FILES) { problems.push('Больше 10 файлов добавить нельзя.'); break; }
       const item = { file, status: large ? 'large' : 'wait', sent: 0, abort: new AbortController() };
       files.push(item);
@@ -183,7 +205,7 @@
   const largeFiles = () => files.filter((f) => f.status === 'large');
 
   function renderLarge() {
-    $('large').hidden = !largeFiles().length;
+    $('large').hidden = manual || !largeFiles().length;
   }
 
   function removeFile(item) {
@@ -263,7 +285,11 @@
   // ─── Отправка ───
 
   function problem() {
-    if (!sel) return 'Выберите бронь';
+    if (manual) {
+      if (!bookings.length && !$('mName').value.trim()) return 'Напишите, как вас зовут';
+      if (!$('mNumber').value.trim()) return 'Напишите номер брони';
+      if (largeFiles().length) return 'Для брони не из списка файлы больше 30 МБ не принимаются. Удалите: ' + largeFiles().map((f) => f.file.name).join(', ');
+    } else if (!sel) return 'Выберите бронь';
     if (consent === null) return 'Отметьте, разрешил ли клиент публикацию';
     if (!$('text').value.trim()) return 'Добавьте текст отзыва';
     if (files.some((f) => f.status === 'error')) return 'Один из файлов не загрузился. Повторите загрузку или удалите его';
@@ -308,7 +334,8 @@
     let r;
     try {
       r = await again(() => api('saveReview', {
-        booking_id: sel.booking_id, publish_consent: consent, text: $('text').value.trim(),
+        ...(manual ? { manual: { rep_name: $('mName').value.trim(), booking_number: $('mNumber').value.trim() } } : { booking_id: sel.booking_id }),
+        publish_consent: consent, text: $('text').value.trim(),
         media_ids: files.filter((f) => f.status !== 'large').map((f) => f.mediaId),
         large_files: largeFiles().map((f) => ({ name: f.file.name, size: f.file.size })), client_request_id: requestId
       }));
@@ -323,8 +350,9 @@
     api('postCard', { review_id: r.review_id }).catch(() => {});
     if (tg && tg.disableClosingConfirmation) tg.disableClosingConfirmation();
     if (tg && tg.HapticFeedback) { try { tg.HapticFeedback.notificationOccurred('success'); } catch (_) {} }
-    $('doneText').textContent = 'Номер записи ' + r.review_id + ', бронь #' + sel.booking_number + ' (' + sel.client_full_name + '). '
-      + (files.length > largeFiles().length ? 'Карточка с фото и видео появится в группе через минуту-другую.' : 'Карточка сейчас появится в группе.');
+    const number = manual ? $('mNumber').value.trim().replace(/^[#№]\s*/, '') : sel.booking_number;
+    $('doneText').textContent = 'Номер записи ' + r.review_id + ', бронь #' + number + (manual ? '. ' : ' (' + sel.client_full_name + '). ')
+      + (r.manual ? 'Мы проверим бронь вручную, после этого карточка появится в группе.' : files.length > largeFiles().length ? 'Карточка с фото и видео появится в группе через минуту-другую.' : 'Карточка сейчас появится в группе.');
     $('todo').hidden = !largeFiles().length;
     $('todoFiles').textContent = largeFiles().map((f) => f.file.name + ' (' + mb(f.file.size) + ')').join(', ');
     setSending(false);
@@ -334,8 +362,8 @@
 
   function reset() {
     files.slice().forEach(removeFile);
-    sel = null; consent = null; requestId = newId();
-    $('text').value = ''; $('q').value = ''; $('err').textContent = '';
+    sel = null; manual = false; consent = null; requestId = newId();
+    $('text').value = ''; $('q').value = ''; $('mNumber').value = ''; $('err').textContent = '';
     renderConsent();
     load();
   }
@@ -343,7 +371,10 @@
   // ─── Запуск ───
 
   $('q').oninput = renderBooking;
-  $('q').onkeydown = (e) => { if (e.key === 'Enter') e.preventDefault(); };
+  ['q', 'mName', 'mNumber'].forEach((id) => { $(id).onkeydown = (e) => { if (e.key === 'Enter') e.preventDefault(); }; });
+  $('mName').oninput = $('mNumber').oninput = touched;
+  $('toManual').onclick = () => setManual(true);
+  $('toList').onclick = () => setManual(false);
   $('change').onclick = () => { sel = null; renderBooking(); };
   $('yes').onclick = () => { consent = true; touched(); renderConsent(); };
   $('no').onclick = () => { consent = false; touched(); renderConsent(); };

@@ -29,6 +29,19 @@
         <input id="q" type="search" autocomplete="off" placeholder="например, 10482 или Иванов">
         <p class="hint">Ваши брони за последние 10 дней</p>
         <div id="list"></div>
+        <button type="button" id="toManual" class="link" hidden>Не вижу своей брони</button>
+      </div>
+      <div id="manual" hidden>
+        <p id="manualHint" class="hint"></p>
+        <div id="mNameBox">
+          <label for="mName">Как вас зовут</label>
+          <input id="mName" class="field" type="text" autocomplete="name" maxlength="100" placeholder="Имя и фамилия">
+        </div>
+        <div>
+          <label for="mNumber">Номер брони</label>
+          <input id="mNumber" class="field" type="text" autocomplete="off" maxlength="60" placeholder="например, 10482">
+        </div>
+        <button type="button" id="toList" class="link">Вернуться к списку броней</button>
       </div>
       <div id="picked" hidden>
         <div class="booking">

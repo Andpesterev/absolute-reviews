@@ -11,14 +11,17 @@ window.demoApi = (function () {
   return async function (req) {
     await new Promise((r) => setTimeout(r, 350));
     switch (req.action) {
-      case 'getMyBookings': return { ok: true, rep: { name: 'Мария Тестова' }, bookings: bookings.map((b) => ({ ...b })) };
+      case 'getMyBookings': return { ok: true, rep: { name: 'Мария Тестова' }, accepts_manual: true, bookings: bookings.map((b) => ({ ...b })) };
       case 'startUpload': { const id = 'u' + ++n; uploads[id] = req; return { ok: true, upload_id: id }; }
       case 'uploadChunk': {
         const up = uploads[req.upload_id];
         const next = req.offset + atob(req.data_base64 || '').length;
         return next >= up.size ? { ok: true, done: true, media_id: req.upload_id } : { ok: true, done: false, next_offset: next };
       }
-      case 'saveReview': bookings.find((b) => b.booking_id === req.booking_id).has_review = true; return { ok: true, review_id: 'R-' + ++n };
+      case 'saveReview':
+        if (req.manual) return { ok: true, review_id: 'R-' + ++n, manual: true };
+        bookings.find((b) => b.booking_id === req.booking_id).has_review = true;
+        return { ok: true, review_id: 'R-' + ++n };
       default: return { ok: true };
     }
   };
