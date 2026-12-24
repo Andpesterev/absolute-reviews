@@ -21,7 +21,7 @@ module.exports = function make() {
     if (total > 50 * MB) throw new Error('UrlFetch: больше 50 МБ');
     const bad = (code, d) => reply(code, { ok: false, description: d });
     if (w.tgFail && w.tgFail(method, p)) return bad(...w.tgFail(method, p));
-    if (method === 'getUpdates') return reply(200, { ok: true, result: w.updates });
+    if (method === 'getUpdates') return reply(200, { ok: true, result: w.updates.filter((u) => u.update_id >= Number(p.offset)).slice(0, Number(p.limit)) });
     if (method === 'sendMediaGroup') {
       const m = JSON.parse(p.media);
       if (m.length < 2 || m.length > 10) return bad(400, 'album size');
@@ -30,12 +30,13 @@ module.exports = function make() {
     }
     if (method === 'sendPhoto' && p.photo._b.length > 10 * MB) return bad(400, 'photo too big');
     if (p.text && p.text.replace(/<[^>]+>/g, '').length > 4096) return bad(400, 'message is too long');
+    for (const v of Object.values(p)) if (typeof v !== 'string' && typeof v !== 'number' && !v._b) throw new Error('тип поля');
     w.tg.push({ method, ...p }); return reply(200, { ok: true, result: { message_id: ++msg } });
   }
 
   const sandbox = {
     console: { log: (...a) => w.calls.push({ log: a.join(' ') }), error: (...a) => { w.calls.push({ error: a.join(' ') }); if (process.env.V) console.error(...a); } },
-    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => k in w.props ? w.props[k] : null, setProperty: (k, v) => { w.props[k] = String(v); }, deleteProperty: (k) => { delete w.props[k]; } }) },
+    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => k in w.props ? w.props[k] : null, setProperty: (k, v) => { w.props[k] = String(v); }, getProperties: () => ({ ...w.props }), deleteProperty: (k) => { delete w.props[k]; } }) },
     CacheService: { getScriptCache: () => ({ get: (k) => w.cache[k] || null, put: (k, v) => { if (v.length > 100 * 1024) throw new Error('cache'); w.cache[k] = v; }, getAll: (ks) => Object.fromEntries(ks.filter((k) => w.cache[k]).map((k) => [k, w.cache[k]])),
       putAll: (o) => { for (const k in o) { if (o[k].length > 100 * 1024) throw new Error('cache'); w.cache[k] = o[k]; } } }) },
     LockService: { getScriptLock: () => ({ tryLock: () => true, waitLock() {}, releaseLock() {} }) },

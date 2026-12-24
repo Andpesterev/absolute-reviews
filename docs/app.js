@@ -9,7 +9,7 @@
   const tg = window.Telegram && window.Telegram.WebApp;
   const demo = !window.API_URL;
 
-  let bookings = [], sel = null, consent = null, files = [], sending = false, saving = false, requestId = newId();
+  let bookings = [], sel = null, consent = null, files = [], sending = false, saving = false, requestId = newId(), acceptsLarge = demo;
 
   // ─── Связь с сервером ───
 
@@ -56,6 +56,7 @@
     try {
       const r = await api('getMyBookings');
       bookings = r.bookings;
+      acceptsLarge = demo || !!r.accepts_large;
       $('rep').textContent = r.rep.name;
       renderBooking();
       show('form');
@@ -127,15 +128,17 @@
     for (const file of list) {
       if (!isMedia(file)) { problems.push('«' + file.name + '» не фото и не видео.'); continue; }
       if (!file.size) { problems.push('«' + file.name + '» пустой.'); continue; }
-      if (file.size > MAX_FILE) { problems.push('«' + file.name + '» весит ' + mb(file.size) + ', а можно до 30 МБ. Обрежьте видео или снизьте качество.'); continue; }
+      const large = file.size > MAX_FILE;
+      if (large && !acceptsLarge) { problems.push('«' + file.name + '» весит ' + mb(file.size) + ', а можно до 30 МБ. Обрежьте видео или снизьте качество.'); continue; }
       if (files.length >= MAX_FILES) { problems.push('Больше 10 файлов добавить нельзя.'); break; }
-      const item = { file, status: 'wait', sent: 0, abort: new AbortController() };
+      const item = { file, status: large ? 'large' : 'wait', sent: 0, abort: new AbortController() };
       files.push(item);
       makeTile(item);
       touched();
     }
     $('fileErr').textContent = problems.join(' ');
     $('add').hidden = files.length >= MAX_FILES;
+    renderLarge();
     pump();
   }
 
@@ -166,6 +169,8 @@
       bar.append(fill);
       box.append(bar);
       item.state.append(box);
+    } else if (item.status === 'large') {
+      item.state.append(el('div', 'load', 'Отправите в группу сами'));
     } else if (item.status === 'error') {
       const redo = el('button', 'redo', 'Не загрузилось. Повторить');
       redo.type = 'button';
@@ -175,6 +180,12 @@
     renderSubmit();
   }
 
+  const largeFiles = () => files.filter((f) => f.status === 'large');
+
+  function renderLarge() {
+    $('large').hidden = !largeFiles().length;
+  }
+
   function removeFile(item) {
     item.abort.abort();
     URL.revokeObjectURL(item.url);
@@ -182,6 +193,7 @@
     files = files.filter((f) => f !== item);
     $('add').hidden = false;
     $('fileErr').textContent = '';
+    renderLarge();
     pump();
     renderSubmit();
   }
@@ -261,7 +273,8 @@
   const uploading = () => files.some((f) => f.status === 'wait' || f.status === 'load');
 
   function renderSubmit() {
-    const total = files.reduce((s, f) => s + f.file.size, 0), sent = files.reduce((s, f) => s + f.sent, 0);
+    const own = files.filter((f) => f.status !== 'large');
+    const total = own.reduce((s, f) => s + f.file.size, 0), sent = own.reduce((s, f) => s + f.sent, 0);
     $('submit').textContent = !sending ? 'Отправить отзыв'
       : uploading() ? 'Догружаю файлы… ' + Math.round(sent / total * 100) + '%' : 'Сохраняю…';
     $('submit').disabled = sending;
@@ -296,7 +309,8 @@
     try {
       r = await again(() => api('saveReview', {
         booking_id: sel.booking_id, publish_consent: consent, text: $('text').value.trim(),
-        media_ids: files.map((f) => f.mediaId), client_request_id: requestId
+        media_ids: files.filter((f) => f.status !== 'large').map((f) => f.mediaId),
+        large_files: largeFiles().map((f) => ({ name: f.file.name, size: f.file.size })), client_request_id: requestId
       }));
     } catch (e) {
       setSending(false);
@@ -310,7 +324,9 @@
     if (tg && tg.disableClosingConfirmation) tg.disableClosingConfirmation();
     if (tg && tg.HapticFeedback) { try { tg.HapticFeedback.notificationOccurred('success'); } catch (_) {} }
     $('doneText').textContent = 'Номер записи ' + r.review_id + ', бронь #' + sel.booking_number + ' (' + sel.client_full_name + '). '
-      + (files.length ? 'Карточка с фото и видео появится в группе через минуту-другую.' : 'Карточка сейчас появится в группе.');
+      + (files.length > largeFiles().length ? 'Карточка с фото и видео появится в группе через минуту-другую.' : 'Карточка сейчас появится в группе.');
+    $('todo').hidden = !largeFiles().length;
+    $('todoFiles').textContent = largeFiles().map((f) => f.file.name + ' (' + mb(f.file.size) + ')').join(', ');
     setSending(false);
     show('done');
     document.querySelector('#done h2').focus();

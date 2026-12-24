@@ -55,6 +55,9 @@ textarea { resize: vertical; display: block; }
 .bar i { display: block; height: 100%; background: #2b78c4; transition: width .3s; }
 .redo { position: absolute; inset: 0; border: 0; background: rgba(255,240,238,.92); color: #b42318; font-size: 12px; font-weight: 600; padding: 28px 6px 6px; }
 
+.note { padding: 10px 12px; border-radius: 10px; background: #fff4d6; color: #5c4300; font-size: 14px; text-align: left; overflow-wrap: anywhere; }
+#todo { max-width: 420px; }
+.note ol { margin: 8px 0 0; padding-left: 20px; }
 .err { font-size: 14px; color: #b42318; }
 .err:empty { display: none; }
 footer { position: sticky; bottom: 0; background: #fff; border-top: 1px solid #e1e5ea; padding: 10px 14px calc(14px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 8px; }

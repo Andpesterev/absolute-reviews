@@ -122,11 +122,54 @@ test('Юра: ключ, забор, файлы удаляются, бронь с
 test('setup: своя таблица по ссылке, повторный запуск, группа, кнопка, чистка', () => {
   const w = make(); w.props.BOT_TOKEN = 't'; w.props.SHEET_ID = 'https://docs.google.com/spreadsheets/d/BOOK/edit?gid=0#gid=0';
   w.props.MEDIA_FOLDER_ID = 'https://drive.google.com/drive/folders/AbC_1-2?usp=sharing'; w.gs.setup(); const key = w.props.YURA_KEY; w.gs.setup();
-  assert.equal(w.props.SHEET_ID, 'BOOK'); assert.equal(w.props.MEDIA_FOLDER_ID, 'AbC_1-2'); assert.ok(!w.props._created); assert.equal(w.props.YURA_KEY, key); assert.equal(w.triggers.length, 2); assert.equal(w.sheet.length, 1);
-  w.updates = [{ my_chat_member: { chat: { id: -1005, type: 'supergroup', title: 'Тест' } } }];
+  assert.equal(w.props.SHEET_ID, 'BOOK'); assert.equal(w.props.MEDIA_FOLDER_ID, 'AbC_1-2'); assert.ok(!w.props._created); assert.equal(w.props.YURA_KEY, key); assert.equal(w.triggers.length, 3); assert.equal(w.sheet.length, 1);
+  w.updates = [{ update_id: 1, my_chat_member: { chat: { id: -1005, type: 'supergroup', title: 'Тест' } } }];
   w.gs.findGroup(); assert.equal(w.props.GROUP_CHAT_ID, '-1005');
   w.props.FORM_LINK = 'https://t.me/b/a'; w.gs.sendFormButton(); assert.match(w.tg[0].reply_markup, /t\.me\/b\/a/);
   w.me = w.initData(ME); const m = upload(w, 5, 'image/png', 'b.png').media_id; w.gs.cleanTemp(); assert.ok(!w.files[m].trashed);
   w.files[m].created = new Date(0); w.gs.cleanTemp(); assert.ok(w.files[m].trashed);
   w.sheet[0][0] = 'другое'; assert.throws(() => w.gs.setup(), /другие заголовки/);
+});
+
+test('тяжёлый файл: карточка просит ответ, бот пересылает его лично', () => {
+  const w = world();
+  w.props.NOTIFY_IDS = '11, 22';
+  assert.equal(w.call({ action: 'getMyBookings', initData: w.me }).accepts_large, true);
+  const small = upload(w, 100, 'image/png', 'a.png').media_id, large_files = [{ name: 'море, <1>.MOV', size: 84 * MB }];
+  assert.equal(code(w.call(review(w, { large_files: Array(11).fill(large_files[0]) }))), 'validation_error');
+  assert.ok(w.call(review(w, { media_ids: [small], large_files })).ok);
+  w.call({ action: 'postCard', initData: w.me, review_id: 'R-1001' });
+  const card = w.tg.at(-1), id = w.rows()[0].group_message_id;
+  assert.match(card.text, /tg:\/\/user\?id=5123456789/); assert.match(card.text, /море &lt;1&gt;\.MOV \(84 МБ\)/); assert.equal(JSON.parse(card.reply_markup).force_reply, true);
+  assert.deepEqual(w.call({ action: 'listNew', yura_key: w.props.YURA_KEY }).reviews[0].large_files, ['море <1>.MOV (84 МБ)']);
+
+  const msg = (update_id, message_id, o) => ({ update_id, message: { message_id, chat: { id: -100, type: 'group', title: 'Т' }, from: { first_name: 'Мария' }, ...o } });
+  w.tg = [];
+  w.updates = [
+    msg(5, 501, { video: {}, reply_to_message: { message_id: id, from: { is_bot: true } } }),
+    msg(6, 502, { text: 'спасибо', reply_to_message: { message_id: id } }),
+    msg(7, 503, { video: {}, reply_to_message: { message_id: 3, from: { is_bot: true } } }),
+    msg(8, 504, { video: {}, chat: { id: -999, type: 'group', title: 'Чужая' }, reply_to_message: { message_id: id } })
+  ];
+  w.tgFail = (m, p) => String(p.chat_id) === '22' ? [403, "bot can't initiate conversation with a user"] : null;   // не нажат Start
+  w.gs.checkGroup(); w.gs.checkGroup();
+  assert.deepEqual(w.tg.map((t) => [t.method, String(t.chat_id)]), [['setMessageReaction', '-100'], ['sendMessage', '-100'], ['sendMessage', '11'], ['forwardMessage', '11']]);
+  assert.match(w.tg[1].text, /к какой брони/); assert.match(w.tg[2].text, /#TEST-10482/); assert.equal(w.tg[3].message_id, '501');
+  assert.equal(w.rows()[0].large_files_messages, '501');
+  w.tgFail = null; w.tg = []; w.gs.checkGroup();                       // нажал Start: сообщение дошло
+  assert.deepEqual(w.tg.map((t) => String(t.chat_id)), ['22', '22']);
+  assert.equal(Object.keys(w.props).filter((k) => k.startsWith('note_')).length, 0);
+
+  w.updates.push(msg(9, 505, { document: {}, reply_to_message: { message_id: id } }));
+  w.tgFail = (m) => m === 'forwardMessage' ? [400, "message can't be forwarded"] : null; w.tg = []; w.gs.checkGroup();
+  assert.equal(w.rows()[0].large_files_messages, '501, 505'); assert.equal(w.tg.filter((t) => /остался в группе/.test(t.text)).length, 2);
+});
+
+test('обновление с прошлой версии: новые колонки справа, группа и люди, смена номера группы', () => {
+  const w = world(); w.sheet[0] = w.sheet[0].slice(0, 19); w.sheet.push(Array(19).fill('x')); w.gs.setup();
+  assert.equal(w.sheet[0].length, 21); assert.equal(w.sheet[1].length, 19); assert.equal(w.sheet[0][20], 'large_files_messages');
+  w.updates = [{ update_id: 1, message: { chat: { id: 11, type: 'private', first_name: 'Андрей' }, text: '/start' } }, { update_id: 2, message: { chat: { id: -100, type: 'group', title: 'Т' }, migrate_to_chat_id: -1007 } }];
+  w.gs.checkGroup(); w.calls = []; w.gs.findPeople(); assert.ok(w.calls.some((c) => c.log === 'Андрей → 11'));
+  assert.equal(w.props.GROUP_CHAT_ID, '-1007');
+  w.props.NOTIFY_IDS = '11'; w.tg = []; w.gs.testNotify(); assert.equal(w.tg[0].chat_id, '11');
 });

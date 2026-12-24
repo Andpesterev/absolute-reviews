@@ -5,6 +5,7 @@
  *   BOT_TOKEN      токен бота из BotFather (обязательно)
  *   GROUP_CHAT_ID  ID группы; заполнит функция findGroup
  *   FORM_LINK      ссылка вида https://t.me/<бот>/<app>
+ *   NOTIFY_IDS     Telegram ID через запятую: кому бот пишет лично о тяжёлых файлах; подскажет findPeople
  *   BOOKINGS_URL   адрес метода Юры; пока пусто, работает вымышленный список броней
  *   BOOKINGS_KEY   ключ API Юры
  *   SHEET_ID       ссылка на готовую таблицу; если пусто, setup создаст новую
@@ -25,12 +26,14 @@ const TG_CARD_TEXT_MAX = 3000;          // лимит сообщения 4096 в
 const POST_TIME_BUDGET_MS = 4 * 60 * 1000;
 const POST_CLAIM_MS = 7 * 60 * 1000;    // дольше 6 минут скрипт не живёт
 const POST_MAX_ATTEMPTS = 12;
+const NOTE_LIFETIME_MS = 3 * 86400000;  // сколько пытаемся доставить личное сообщение
 
 const SHEET_NAME = 'Reviews';
 const COLUMNS = [
   'review_id', 'created_at', 'booking_id', 'booking_number', 'client_full_name', 'destination',
   'rep_name', 'rep_telegram_id', 'publish_consent', 'text', 'photo_files', 'video_files',
-  'group_message_id', 'status', 'imported_at', 'client_request_id', 'file_ids', 'hotel', 'dates'
+  'group_message_id', 'status', 'imported_at', 'client_request_id', 'file_ids', 'hotel', 'dates',
+  'large_files', 'large_files_messages'
 ];
 
 // ───────────────────────── Вход: все запросы приходят сюда ─────────────────────────
@@ -95,7 +98,7 @@ function checkInitData_(initData) {
   let user = null;
   try { user = JSON.parse(fields.user); } catch (_) {}
   if (!user || !user.id) throw fail_('auth_invalid', 'Telegram не передал пользователя');
-  return { id: String(user.id), name: [user.first_name, user.last_name].filter(String).join(' ') };
+  return { id: String(user.id), name: [user.first_name, user.last_name].filter(Boolean).join(' ') };
 }
 
 // ───────────────────────── Брони ─────────────────────────
@@ -106,6 +109,7 @@ function getMyBookings_(req, user) {
   const pending = pendingBookingIds_(readRows_());
   return {
     rep: { name: mine[0].rep_name },
+    accepts_large: true,   // форма понимает, что сервер умеет принимать тяжёлые файлы через группу
     bookings: mine.map(function (b) {
       return {
         booking_id: b.booking_id, booking_number: b.booking_number, client_full_name: b.client_full_name,
@@ -238,6 +242,8 @@ function saveReview_(req, user) {
   if (text.length > MAX_TEXT) throw fail_('validation_error', 'Текст длиннее ' + MAX_TEXT + ' символов');
   if (!Array.isArray(ids) || ids.length > MAX_FILES) throw fail_('validation_error', 'Не больше ' + MAX_FILES + ' файлов');
   if (new Set(ids).size !== ids.length) throw fail_('validation_error', 'Один файл добавлен дважды');
+  const large = largeFiles_(req.large_files);
+  if (ids.length + large.length > MAX_FILES) throw fail_('validation_error', 'Не больше ' + MAX_FILES + ' файлов');
   if (!/^[\w-]{8,64}$/.test(req.client_request_id || '')) throw fail_('validation_error', 'Нет client_request_id');
 
   const lock = LockService.getScriptLock();
@@ -271,7 +277,8 @@ function saveReview_(req, user) {
       destination: booking.destination, rep_name: booking.rep_name, rep_telegram_id: user.id,
       publish_consent: req.publish_consent ? 'Да' : 'Нет', text: text, photo_files: names('image'), video_files: names('video'),
       status: 'new', client_request_id: req.client_request_id, file_ids: files.map(function (f) { return f.id; }).join(', '),
-      hotel: booking.hotel || '', dates: datesText_(booking.date_from, booking.date_to)
+      hotel: booking.hotel || '', dates: datesText_(booking.date_from, booking.date_to),
+      large_files: large.join(', ')
     };
     sheet_().appendRow(COLUMNS.map(function (c) { return asText_(row[c]); }));
     SpreadsheetApp.flush();
@@ -279,6 +286,15 @@ function saveReview_(req, user) {
   } finally {
     lock.releaseLock();
   }
+}
+
+/** Имена и размеры файлов, которые оператор отправит в группу сам. */
+function largeFiles_(list) {
+  if (!list) return [];
+  if (!Array.isArray(list)) throw fail_('validation_error', 'Неверный список тяжёлых файлов');
+  return list.map(function (f) {
+    return String(f && f.name || 'файл').replace(/[,\s]+/g, ' ').slice(0, 80) + ' (' + Math.round(Number(f && f.size || 0) / MB) + ' МБ)';
+  });
 }
 
 /** Файл должен быть загружен этим же оператором и не принадлежать другому отзыву. */
@@ -413,17 +429,22 @@ function sendBatch_(batch, done) {
 function cardMessage_(row, state) {
   let text = String(row.text);
   if (text.length > TG_CARD_TEXT_MAX) text = text.slice(0, TG_CARD_TEXT_MAX) + '… (текст сокращён)';
-  const place = [row.hotel, row.destination].filter(String).join(', ');
+  const place = [row.hotel, row.destination].filter(Boolean).join(', ');
   const lines = [
     '<b>Новый отзыв · #' + html_(row.booking_number) + '</b>',
     'Клиент: ' + html_(row.client_full_name),
-    html_([place, row.dates].filter(String).join(' · ')),
+    html_([place, row.dates].filter(Boolean).join(' · ')),
     row.publish_consent === 'Да' ? '✅ Публикация разрешена' : '⛔ Публикация не разрешена',
     '<blockquote>' + html_(text) + '</blockquote>'
   ];
   if (state.failed) lines.push('Не удалось показать здесь файлов: ' + state.failed + '. Они сохранены на Drive.');
   lines.push('Добавлено: ' + html_(row.rep_name) + ' · в таблице как ' + row.review_id);
+  if (row.large_files) {
+    lines.push('', '📎 <a href="tg://user?id=' + row.rep_telegram_id + '">' + html_(row.rep_name) + '</a>, отправьте <b>ответом на это сообщение</b>: ' + html_(row.large_files));
+  }
   const payload = { chat_id: need_('GROUP_CHAT_ID'), parse_mode: 'HTML', text: lines.join('\n') };
+  // У автора отзыва Telegram сам откроет поле ответа на карточку.
+  if (row.large_files) payload.reply_markup = JSON.stringify({ force_reply: true, selective: true, input_field_placeholder: 'Прикрепите видео' });
   if (state.first) payload.reply_parameters = JSON.stringify({ message_id: state.first, allow_sending_without_reply: true });
   return payload;
 }
@@ -436,6 +457,111 @@ function telegram_(method, payload) {
   const err = new Error('Telegram ' + method + ': ' + res.getResponseCode() + ' ' + (body.description || ''));
   err.telegram = res.getResponseCode();
   throw err;
+}
+
+// ───────────────────────── Тяжёлые файлы: ответы на карточку и личные сообщения ─────────────────────────
+// Бот не может скачать файл больше 20 МБ, но может переслать сообщение с ним. Поэтому файл остаётся в Telegram,
+// а получатели из NOTIFY_IDS видят его в личных сообщениях вместе с номером брони.
+
+/** Триггер раз в 5 минут: читает новые ответы боту и доставляет личные сообщения. */
+function checkGroup() {
+  pullUpdates_();
+  deliverNotes_();
+}
+
+/** Telegram отдаёт каждое сообщение один раз, поэтому все функции читают их только здесь. */
+function pullUpdates_() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return;
+  try {
+    const props = PropertiesService.getScriptProperties();
+    let updates;
+    do {
+      updates = telegram_('getUpdates', { offset: prop_('TG_OFFSET') || '0', limit: '100', allowed_updates: JSON.stringify(['message', 'my_chat_member']) });
+      updates.forEach(function (u) {
+        try { handleUpdate_(u); } catch (err) { console.error('Сообщение ' + u.update_id + ' не обработано: ' + err); }
+        props.setProperty('TG_OFFSET', String(u.update_id + 1));
+      });
+    } while (updates.length === 100);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function handleUpdate_(u) {
+  const m = u.message || u.my_chat_member;
+  if (!m || !m.chat) return;
+  if (/group/.test(m.chat.type)) remember_('SEEN_GROUPS', m.chat.id, m.chat.title);
+  if (m.chat.type === 'private') remember_('SEEN_PEOPLE', m.chat.id, [m.chat.first_name, m.chat.last_name].filter(Boolean).join(' '));
+  if (String(m.chat.id) !== prop_('GROUP_CHAT_ID') || !u.message) return;
+  if (m.migrate_to_chat_id) {   // Telegram превратил группу в супергруппу, у неё новый номер
+    PropertiesService.getScriptProperties().setProperty('GROUP_CHAT_ID', String(m.migrate_to_chat_id));
+    return;
+  }
+  if (m.reply_to_message && (m.video || m.document || m.photo || m.animation || m.video_note)) receiveLarge_(m);
+}
+
+function receiveLarge_(m) {
+  // Ищем с конца: после смены группы номера старых сообщений могут повториться.
+  const row = readRows_().reverse().find(function (r) { return String(r.group_message_id) === String(m.reply_to_message.message_id); });
+  if (!row) {
+    if ((m.reply_to_message.from || {}).is_bot) {
+      telegram_('sendMessage', { chat_id: m.chat.id, text: 'Не понимаю, к какой брони этот файл. Отправьте его ответом на карточку «Новый отзыв».',
+        reply_parameters: JSON.stringify({ message_id: m.message_id, allow_sending_without_reply: true }) });
+    }
+    return;
+  }
+  const got = split_(row.large_files_messages);
+  if (got.indexOf(String(m.message_id)) >= 0) return;
+  const from = m.from ? [m.from.first_name, m.from.last_name].filter(Boolean).join(' ') : '';
+  const text = 'Файл к отзыву ' + row.review_id + '\nБронь: #' + row.booking_number + '\nКлиент: ' + row.client_full_name + (from ? '\nПрислано: ' + from : '');
+  split_(prop_('NOTIFY_IDS')).forEach(function (to) {
+    PropertiesService.getScriptProperties().setProperty('note_' + m.message_id + '_' + to,
+      JSON.stringify({ to: to, text: text, chat: String(m.chat.id), message: m.message_id, at: Date.now() }));
+  });
+  setCell_(row.review_id, 'large_files_messages', got.concat(m.message_id).join(', '));
+  try {
+    telegram_('setMessageReaction', { chat_id: m.chat.id, message_id: String(m.message_id), reaction: JSON.stringify([{ type: 'emoji', emoji: '👍' }]) });
+  } catch (err) { console.log('Не удалось поставить 👍: ' + err); }
+}
+
+/** Сообщение лежит в свойствах, пока не дойдёт: например, пока получатель не нажал Start. */
+function deliverNotes_() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return;
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const all = props.getProperties();
+    Object.keys(all).filter(function (k) { return k.indexOf('note_') === 0; }).sort().forEach(function (key) {
+      const note = JSON.parse(all[key]);
+      try {
+        if (!note.told) {
+          telegram_('sendMessage', { chat_id: note.to, text: note.text });
+          note.told = true;
+          props.setProperty(key, JSON.stringify(note));
+        }
+        try {
+          telegram_('forwardMessage', { chat_id: note.to, from_chat_id: note.chat, message_id: String(note.message) });
+        } catch (err) {
+          if (err.telegram !== 400) throw err;
+          telegram_('sendMessage', { chat_id: note.to, text: 'Переслать файл не получилось, он остался в группе.' });
+        }
+        props.deleteProperty(key);
+      } catch (err) {
+        console.error('Личное сообщение для ' + note.to + ' не доставлено. Человек нажал Start в чате с ботом? ' + err);
+        if (Date.now() - note.at > NOTE_LIFETIME_MS) props.deleteProperty(key);
+      }
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Запоминает последние 30 групп или людей, которых видел бот. */
+function remember_(property, id, name) {
+  const seen = JSON.parse(prop_(property) || '[]').filter(function (x) { return x.id !== String(id); });
+  seen.push({ id: String(id), name: name || '' });
+  PropertiesService.getScriptProperties().setProperty(property, JSON.stringify(seen.slice(-30)));
 }
 
 // ───────────────────────── Методы для Юры ─────────────────────────
@@ -452,6 +578,7 @@ function listNew_() {
         review_id: r.review_id, created_at: r.created_at, booking_id: r.booking_id, booking_number: r.booking_number,
         client_full_name: r.client_full_name, destination: r.destination, rep_name: r.rep_name,
         rep_telegram_id: String(r.rep_telegram_id), publish_consent: r.publish_consent === 'Да', text: String(r.text),
+        large_files: split_(r.large_files),   // эти файлы остались в Telegram, методом getFile их не получить
         files: ids.map(function (id, i) { return { file_id: id, name: names[i], type: videos.indexOf(names[i]) >= 0 ? 'video' : 'photo' }; })
       };
     })
@@ -504,36 +631,56 @@ function setup() {
   if (!sheet.getLastRow()) {
     sheet.appendRow(COLUMNS);
     sheet.setFrozenRows(1);
-  } else if (sheet.getDataRange().getValues()[0].slice(0, COLUMNS.length).join() !== COLUMNS.join()) {
-    throw new Error('На листе Reviews другие заголовки. Переименуйте этот лист и запустите setup ещё раз: нужный лист создастся сам');
+  } else {
+    // Колонки добавляем только справа, чтобы не сдвинуть уже сохранённые отзывы.
+    const head = sheet.getDataRange().getValues()[0].filter(Boolean);
+    if (head.join() !== COLUMNS.slice(0, head.length).join()) throw new Error('На листе Reviews другие заголовки. Переименуйте этот лист и запустите setup ещё раз: нужный лист создастся сам');
+    COLUMNS.slice(head.length).forEach(function (name, i) { sheet.getRange(1, head.length + i + 1).setValue(name); });
   }
   const folder = prop_('MEDIA_FOLDER_ID');
   props.setProperty('MEDIA_FOLDER_ID', folder ? (/folders\/([\w-]+)/.exec(folder) || [0, folder.trim()])[1] : DriveApp.createFolder('Reviews media').getId());
   if (!prop_('TEMP_FOLDER_ID')) props.setProperty('TEMP_FOLDER_ID', DriveApp.createFolder('Reviews media (временные)').getId());
   if (!prop_('YURA_KEY')) props.setProperty('YURA_KEY', (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, ''));
   ScriptApp.getProjectTriggers().forEach(function (t) {
-    if (['retryCards', 'cleanTemp'].indexOf(t.getHandlerFunction()) >= 0) ScriptApp.deleteTrigger(t);
+    if (['retryCards', 'cleanTemp', 'checkGroup'].indexOf(t.getHandlerFunction()) >= 0) ScriptApp.deleteTrigger(t);
   });
   ScriptApp.newTrigger('retryCards').timeBased().everyMinutes(10).create();
+  ScriptApp.newTrigger('checkGroup').timeBased().everyMinutes(5).create();
   ScriptApp.newTrigger('cleanTemp').timeBased().everyDays(1).atHour(4).create();
   console.log('Готово. Таблица: ' + SpreadsheetApp.openById(prop_('SHEET_ID')).getUrl());
 }
 
 /** Шаг 2. Находит группу, куда добавили бота, и запоминает её. */
 function findGroup() {
-  const groups = {};
-  telegram_('getUpdates', { allowed_updates: JSON.stringify(['message', 'my_chat_member']) }).forEach(function (u) {
-    const chat = (u.message || u.my_chat_member || {}).chat;
-    if (chat && /group/.test(chat.type)) groups[chat.id] = chat.title;
-  });
-  const ids = Object.keys(groups);
-  ids.forEach(function (id) { console.log(groups[id] + ' → ' + id); });
-  if (ids.length === 1) {
-    PropertiesService.getScriptProperties().setProperty('GROUP_CHAT_ID', ids[0]);
+  pullUpdates_();
+  const groups = JSON.parse(prop_('SEEN_GROUPS') || '[]');
+  groups.forEach(function (g) { console.log(g.name + ' → ' + g.id); });
+  if (groups.length === 1) {
+    PropertiesService.getScriptProperties().setProperty('GROUP_CHAT_ID', groups[0].id);
     console.log('Группа сохранена в GROUP_CHAT_ID');
   } else {
-    console.log(ids.length ? 'Групп несколько: впишите нужный номер в свойство GROUP_CHAT_ID' : 'Группа не найдена: напишите в ней /start@имя_бота и запустите ещё раз');
+    console.log(groups.length ? 'Групп несколько: впишите нужный номер в свойство GROUP_CHAT_ID' : 'Группа не найдена: напишите в ней /start@имя_бота и запустите ещё раз');
   }
+}
+
+/** Показывает Telegram ID тех, кто нажал Start в личном чате с ботом. Нужные впишите в NOTIFY_IDS через запятую. */
+function findPeople() {
+  pullUpdates_();
+  const people = JSON.parse(prop_('SEEN_PEOPLE') || '[]');
+  people.forEach(function (p) { console.log(p.name + ' → ' + p.id); });
+  if (!people.length) console.log('Пока никто не нажал Start в чате с ботом');
+}
+
+/** Проверяет личные сообщения: каждый из NOTIFY_IDS должен получить короткий текст. */
+function testNotify() {
+  const ids = split_(prop_('NOTIFY_IDS'));
+  if (!ids.length) console.log('Свойство NOTIFY_IDS пустое');
+  ids.forEach(function (id) {
+    try {
+      telegram_('sendMessage', { chat_id: id, text: 'Проверка: сюда бот будет присылать тяжёлые файлы к отзывам.' });
+      console.log(id + ': дошло');
+    } catch (err) { console.log(id + ': не дошло, человеку нужно нажать Start в чате с ботом. ' + err); }
+  });
 }
 
 /** Шаг 3. Сообщение с кнопкой «Добавить отзыв». Его нужно закрепить в группе. */
@@ -562,7 +709,7 @@ function need_(name) { const v = prop_(name); if (!v) throw new Error('Не за
 function tz_() { return Session.getScriptTimeZone(); }
 function hex_(bytes) { return bytes.map(function (b) { return ((b + 256) % 256).toString(16).padStart(2, '0'); }).join(''); }
 function html_(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
-function split_(s) { return String(s || '').split(',').map(function (x) { return x.trim(); }).filter(String); }
+function split_(s) { return String(s || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean); }
 /** Апостроф говорит таблице «это текст»: отзыв, начатый со знака «=», не станет формулой. */
 function asText_(v) { return typeof v === 'number' ? v : v ? "'" + v : ''; }
 
