@@ -305,5 +305,7 @@ test('формат базы: всё текстом, has_review «0», даты �
   const set = (book_id) => w.call({ action: 'setBookId', initData: w.initData({ id: 11 }), review_id: 'R-1003', book_id });
   assert.equal(code(set('PRL-44721218')), 'review_exists');
   w.sheet.splice(1, 1); assert.equal(set('PRL-44721218').book_id, '44721218');
+  w.call(review(w, { book_id: undefined, manual: { number: 'PH-111' }, client_request_id: 'req-prl00003' }));
+  assert.equal(w.call({ action: 'setBookId', initData: w.initData({ id: 11 }), review_id: 'R-1004', book_id: 'ph-40000111' }).book_id, '40000111');
   w.calls = []; w.gs.checkBookings(); assert.ok(w.calls.some((c) => /совпадают с book_id: 3 из 3/.test(c.log || '')));
 });

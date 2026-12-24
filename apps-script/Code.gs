@@ -622,10 +622,7 @@ function setBookId_(req, user) {
   try {
     const row = checkedRow_(req, user);
     if (!isManual_(row)) return { already: true, book_id: String(row.book_id) };
-    try {   // ввели номер вида PRL-44721218: берём book_id этой брони
-      const known = allBookings_({ id: String(row.rep_telegram_id), name: '' }).find(function (b) { return isBooking_(b, value); });
-      if (known) value = String(known.book_id);
-    } catch (err) { console.error('Номер не сверен со списком: ' + hideKey_(err)); }
+    value = value.replace(/^[a-z]{2,4}-(\d+)$/i, '$1');   // PRL-44721218: цифры номера и есть book_id
     const twin = readRows_().find(function (r) { return r.status === 'new' && sameNumber_(r.book_id, value); });
     if (twin) throw fail_('review_exists', 'По этой брони уже есть отзыв ' + twin.review_id);
     row.book_id = /^[1-9]\d{0,14}$/.test(value) ? Number(value) : value;
@@ -983,6 +980,7 @@ function checkBookings() {
   const days = all.map(function (b) { return b.date_from; }).concat(all.map(function (b) { return b.date_to; })).sort();
   console.log('С Telegram ID репа: ' + count(function (b) { return /^[1-9]\d{4,}$/.test(b.rep_telegram_id); }) + ', разных репов: ' + new Set(all.map(function (b) { return b.rep_telegram_id; })).size);
   console.log('Отзыв уже есть: ' + count(function (b) { return b.has_review; }) + '. Даты: с ' + days[0] + ' по ' + days[days.length - 1]);
+  // На этом совпадении держится ввод номера вида PRL-44721218 в setBookId_.
   console.log('Цифры booking_number совпадают с book_id: ' + count(function (b) { return b.booking_number.replace(/\D/g, '') === b.book_id; }) + ' из ' + all.length + '. Повторов book_id: ' + (all.length - new Set(all.map(function (b) { return b.book_id; })).size));
   split_(prop_('NOTIFY_IDS')).forEach(function (id) { console.log('Броней у проверяющего ' + id + ': ' + count(function (b) { return b.rep_telegram_id === id; })); });
 }
