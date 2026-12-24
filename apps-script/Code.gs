@@ -102,7 +102,7 @@ function checkInitData_(initData) {
 
 function getMyBookings_(req, user) {
   const mine = bookingsOf_(user);
-  if (!mine.length) throw fail_('rep_not_found', 'У вас нет броней за последние 10 дней. Если это ошибка, напишите Андрею');
+  if (!mine.length) throw fail_('rep_not_found', 'У вас нет броней за последние 10 дней. Если это ошибка, напишите в группу «Absolute Отзывы»');
   const pending = pendingBookingIds_(readRows_());
   return {
     rep: { name: mine[0].rep_name },
