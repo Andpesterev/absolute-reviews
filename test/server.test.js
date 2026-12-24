@@ -258,3 +258,25 @@ test('setup переименовывает старые колонки', () => {
   const w = world(); w.sheet[0][2] = 'booking_id'; w.sheet[0][3] = 'booking_number'; w.gs.setup();
   assert.equal(w.sheet[0].slice(2, 4).join(), 'book_id,manual_number');
 });
+
+test('новый оператор: ID внесли в базу, окно сразу показывает его брони мимо кэша', () => {
+  const w = world(); w.props.NOTIFY_IDS = '11'; w.props.FORM_LINK = 'https://t.me/b/a'; w.props.BOOKINGS_URL = 'https://yura/b';
+  const b = (book_id, rep_telegram_id, has_review) => ({ book_id, client_full_name: 'К' + book_id, destination: 'Х', date_from: '2026-12-12', date_to: '2026-12-19', rep_name: 'Мария Иванова', rep_telegram_id, has_review });
+  let items = [b(5, '', false), b(6, '', true), b(7, '8', false)], up = true;
+  w.bookings = () => ({ getResponseCode: () => up ? 200 : 500, getContentText: () => JSON.stringify({ items }) });
+  w.call(review(w, { book_id: undefined, manual: { rep_name: 'Маша', number: '5' } })); w.gs.retryCards();
+  assert.match(w.tg[0].text, /Внесите этот Telegram ID в базу/); assert.match(w.tg[0].reply_markup, /Выбрать бронь/);
+  const boss = w.initData({ id: 11 }), get = () => w.call({ action: 'getManual', initData: boss, review_id: 'R-1001' });
+  let g = get(); assert.equal(g.rep_unknown, true); assert.equal(g.rep_telegram_id, '5123456789'); assert.equal(g.bookings.length, 0);
+  items = [b(5, 5123456789, false), b(6, '5123456789', true), b(7, '8', false)];
+  g = get(); assert.deepEqual(g.bookings.map((x) => [x.book_id, x.has_review]), [[5, false], [6, true]]); assert.ok(!('rep_telegram_id' in g.bookings[0]));
+  up = false; g = get(); assert.equal(g.ok, true); assert.match(g.bookings_error, /не загрузился/); up = true;
+  assert.equal(w.call({ action: 'setBookId', initData: boss, review_id: 'R-1001', book_id: 5 }).ok, true);
+  const row = w.rows()[0]; assert.equal(row.book_id, 5); assert.equal(row.rep_name, 'Мария Иванова'); assert.equal(row.client_full_name, 'К5'); assert.equal(row.manual_number, '5');
+});
+
+test('TEST_NEW_REPS: человек неизвестен на тестовых бронях, пока его ID в списке', () => {
+  const w = world(); w.props.TEST_NEW_REPS = '1, 5123456789';
+  const n = () => w.call({ action: 'getMyBookings', initData: w.me }).bookings.length;
+  assert.equal(n(), 0); w.props.TEST_NEW_REPS = '1'; assert.equal(n(), 3);
+});

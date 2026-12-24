@@ -19,7 +19,7 @@ form main { flex: 1; width: 100%; max-width: 560px; margin: 0 auto; padding: 14p
 section { background: #fff; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
 h2 { font-size: 13px; font-weight: 600; color: #5f6b77; text-transform: uppercase; }
 h2 label { font-weight: 600; }
-#picker, #list, #manual { display: flex; flex-direction: column; gap: 10px; }
+#picker, #list, #manual, #cList { display: flex; flex-direction: column; gap: 10px; }
 /* 16px: иначе iPhone приближает страницу при вводе */
 #q, .field, textarea { width: 100%; border: 1px solid #cfd6dd; border-radius: 10px; padding: 10px 12px; font-size: 16px; background: #fff; }
 .field { margin-top: 6px; }
@@ -77,3 +77,7 @@ footer > * { width: 100%; max-width: 532px; margin: 0 auto; }
 .plainbox { background: #f6f8fa; border-color: #e1e5ea; }
 .booking.plainbox small { color: #5f6b77; }
 .quote { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
+#cList:empty, .hint:empty { display: none; }
+.item[aria-pressed=true] { border: 2px solid #2b78c4; background: #e8f1fb; }
+.link.small { min-height: 32px; font-size: 14px; text-decoration: underline; }
+#cTg { user-select: all; -webkit-user-select: all; }

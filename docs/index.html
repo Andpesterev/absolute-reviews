@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Отзыв клиента</title>
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body>
@@ -95,9 +95,20 @@
       </div>
       <p id="cText" class="quote"></p>
     </section>
-    <section>
+    <section aria-labelledby="cBook">
+      <h2 id="cBook">Бронь</h2>
+      <div id="cSteps" class="note" hidden>
+        <strong>Этого человека нет в базе или у него нет свежих броней</strong>
+        <ol>
+          <li>Внесите в базу его Telegram ID: <b id="cTg"></b> <button type="button" id="cCopy" class="link small">Скопировать</button></li>
+          <li>Вернитесь сюда и нажмите «Проверить снова»: появятся его брони.</li>
+        </ol>
+      </div>
+      <p id="cHint" class="hint"></p>
+      <div id="cList"></div>
+      <button type="button" id="cAgain" class="plain">Проверить снова</button>
       <div>
-        <label for="cId">book_id из базы</label>
+        <label for="cId">book_id, можно ввести вручную</label>
         <input id="cId" class="field" type="text" autocomplete="off" maxlength="41">
       </div>
       <p class="hint">После сохранения отзыв уйдёт в группу и в базу, а карточка в чате с ботом удалится у всех.</p>
@@ -125,8 +136,8 @@
   <button id="close" class="link">Закрыть</button>
 </main>
 
-<script src="config.js?v=4"></script>
-<script src="demo.js?v=4"></script>
-<script src="app.js?v=4"></script>
+<script src="config.js?v=5"></script>
+<script src="demo.js?v=5"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>

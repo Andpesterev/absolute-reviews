@@ -87,6 +87,16 @@
     return e;
   }
 
+  function bookingItem(b, onclick) {
+    const item = el('button', 'item');
+    item.type = 'button';
+    item.disabled = b.has_review;
+    item.append(el('b', '', b.client_full_name), el('span', '', '#' + b.book_id + ' · ' + place(b) + ' · ' + dates(b)));
+    if (b.has_review) item.append(el('span', 'has', 'Отзыв уже есть'));
+    item.onclick = onclick;
+    return item;
+  }
+
   function renderBooking() {
     $('picker').hidden = !!sel || manual;
     $('picked').hidden = !sel || manual;
@@ -109,15 +119,7 @@
     const norm = (s) => s.toLowerCase().replace(/ё/g, 'е');
     const q = norm($('q').value.trim());
     const found = bookings.filter((b) => norm(b.book_id + ' ' + b.client_full_name).includes(q));
-    $('list').replaceChildren(...found.map((b) => {
-      const item = el('button', 'item');
-      item.type = 'button';
-      item.disabled = b.has_review;
-      item.append(el('b', '', b.client_full_name), el('span', '', '#' + b.book_id + ' · ' + place(b) + ' · ' + dates(b)));
-      if (b.has_review) item.append(el('span', 'has', 'Отзыв уже есть'));
-      item.onclick = () => { sel = b; touched(); renderBooking(); $('change').focus({ preventScroll: true }); };
-      return item;
-    }));
+    $('list').replaceChildren(...found.map((b) => bookingItem(b, () => { sel = b; touched(); renderBooking(); $('change').focus({ preventScroll: true }); })));
     if (!found.length) $('list').append(el('p', 'hint', 'Ничего не найдено. Проверьте номер брони.'));
   }
 
@@ -384,18 +386,61 @@
       $('cName').textContent = r.rep_name + ' · ' + r.created_at;
       $('cInfo').textContent = (r.publish_consent ? 'Публикация разрешена' : 'Публикация не разрешена') + (r.files ? ' · файлов: ' + r.files : '');
       $('cText').textContent = r.text;
+      renderChoice(r);
       show('check');
-      $('cId').focus();
     } catch (e) {
       $('noticeText').textContent = e.message;
       $('retry').hidden = !e.network;
     }
   }
 
+  /** Брони автора отзыва. Если их нет, подсказываем внести его Telegram ID в базу. */
+  function renderChoice(r) {
+    const list = r.bookings || [];
+    $('cList').replaceChildren(...list.map((b) => bookingItem(b, () => { $('cId').value = b.book_id; $('cErr').textContent = ''; markChosen(); })));
+    [...$('cList').children].forEach((item, i) => { item.dataset.id = list[i].book_id; });
+    $('cHint').textContent = r.bookings_error || (list.length ? 'Брони этого человека за последние 10 дней. Выберите нужную или введите book_id ниже.'
+      : r.rep_unknown ? '' : 'Свежих броней у этого оператора нет. Введите book_id ниже.');
+    $('cSteps').hidden = list.length > 0 || !r.rep_unknown || !!r.bookings_error;
+    $('cTg').textContent = r.rep_telegram_id;
+    $('cAgain').hidden = list.length > 0;
+    markChosen();
+  }
+
+  function markChosen() {
+    const value = $('cId').value.trim().replace(/^[#№]\s*/, '');
+    [...$('cList').children].forEach((item) => { item.setAttribute('aria-pressed', item.dataset.id === value); });
+  }
+
+  async function refreshChoice() {
+    $('cAgain').disabled = true;
+    $('cAgain').textContent = 'Проверяю…';
+    $('cErr').textContent = '';
+    try {
+      const r = await api('getManual', { review_id: checkId });
+      if (!r.open) { checked('Этот отзыв уже разобран', 'book_id: ' + r.book_id); return; }
+      renderChoice(r);
+      if (!r.bookings.length && !r.bookings_error) $('cErr').textContent = 'Броней пока нет. Проверьте, что Telegram ID сохранён в базе';
+    } catch (e) {
+      $('cErr').textContent = e.message;
+    } finally {
+      $('cAgain').disabled = false;
+      $('cAgain').textContent = 'Проверить снова';
+    }
+  }
+
+  async function copyId() {
+    try { await navigator.clipboard.writeText($('cTg').textContent); $('cCopy').textContent = 'Скопировано'; } catch (_) {
+      getSelection().selectAllChildren($('cTg'));   // копирование запрещено: хотя бы выделим
+      $('cCopy').textContent = 'Скопируйте выделенное';
+    }
+    setTimeout(() => { $('cCopy').textContent = 'Скопировать'; }, 2500);
+  }
+
   async function saveCheck(ev) {
     ev.preventDefault();
     const value = $('cId').value.trim();
-    $('cErr').textContent = value ? '' : 'Введите book_id';
+    $('cErr').textContent = value ? '' : 'Выберите бронь или введите book_id';
     if (!value) return;
     $('cSave').disabled = $('cId').disabled = true;
     $('cSave').textContent = 'Сохраняю…';
@@ -421,6 +466,9 @@
   // ─── Запуск ───
 
   $('check').onsubmit = saveCheck;
+  $('cId').oninput = () => { $('cErr').textContent = ''; markChosen(); };
+  $('cAgain').onclick = refreshChoice;
+  $('cCopy').onclick = copyId;
 
   $('q').oninput = renderBooking;
   ['q', 'mName', 'mNumber'].forEach((id) => { $(id).onkeydown = (e) => { if (e.key === 'Enter') e.preventDefault(); }; });

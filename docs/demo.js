@@ -7,7 +7,7 @@ window.demoApi = (function () {
     { book_id: 90003, client_full_name: 'Образцов Дмитрий Андреевич', destination: 'Мальдивы', hotel: '', date_from: day(-14), date_to: day(-4), has_review: true }
   ];
   const uploads = {};
-  let n = 1000;
+  let n = 1000, asked = 0;   // asked: со второй проверки человек «появляется» в базе
   return async function (req) {
     await new Promise((r) => setTimeout(r, 350));
     switch (req.action) {
@@ -22,7 +22,7 @@ window.demoApi = (function () {
         if (req.manual) return { ok: true, review_id: 'R-' + ++n, manual: true };
         bookings.find((b) => b.book_id === req.book_id).has_review = true;
         return { ok: true, review_id: 'R-' + ++n };
-      case 'getManual': return { ok: true, review_id: req.review_id, open: true, book_id: '', manual_number: '1111', rep_name: 'Мария Тестова', created_at: '2026-12-24 16:55', publish_consent: true, text: 'Отличная поездка, спасибо!', files: 1 };
+      case 'getManual': return { ok: true, review_id: req.review_id, open: true, book_id: '', manual_number: '1111', rep_name: 'Мария Тестова', created_at: '2026-12-24 16:55', rep_telegram_id: '5123456789', rep_unknown: true, bookings_error: '', bookings: ++asked > 1 ? bookings.map((b) => ({ ...b })) : [], publish_consent: true, text: 'Отличная поездка, спасибо!', files: 1 };
       case 'setBookId': return { ok: true, already: false, book_id: req.book_id };
       default: return { ok: true };
     }

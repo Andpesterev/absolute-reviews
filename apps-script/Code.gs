@@ -8,6 +8,7 @@
  *   NOTIFY_IDS     Telegram ID через запятую: кому бот пишет лично о тяжёлых файлах и отзывах, заполненных вручную; подскажет findPeople
  *   BOOKINGS_URL   адрес метода Юры; пока пусто, работает вымышленный список броней
  *   BOOKINGS_KEY   ключ API Юры
+ *   TEST_NEW_REPS  только для тестовых броней: Telegram ID через запятую, которых будто бы ещё нет в базе
  *   SHEET_ID       ссылка на готовую таблицу; если пусто, setup создаст новую
  *   MEDIA_FOLDER_ID  ссылка на папку Reviews media; если пусто, setup создаст новую
  * Остальные свойства (временную папку, YURA_KEY) создаёт функция setup.
@@ -116,31 +117,36 @@ function getMyBookings_(req, user) {
     rep: { name: mine.length ? mine[0].rep_name : '' },   // пусто: человека нет в базе или у него нет свежих броней
     accepts_large: true,   // форма понимает, что сервер умеет принимать тяжёлые файлы через группу
     accepts_manual: true,  // и отзывы на бронь, которой нет в списке
-    bookings: mine.map(function (b) {
-      return {
-        book_id: b.book_id, client_full_name: b.client_full_name,
-        destination: b.destination, hotel: b.hotel || '', date_from: b.date_from, date_to: b.date_to,
-        has_review: !!b.has_review || !!pending[String(b.book_id)]
-      };
-    })
+    bookings: publicBookings_(mine, pending)
   };
 }
 
-function bookingsOf_(user) {
-  return allBookings_(user).filter(function (b) { return String(b.rep_telegram_id) === user.id; });
+/** То, что можно показать в форме: без лишних полей. */
+function publicBookings_(list, pending) {
+  return list.map(function (b) {
+    return {
+      book_id: b.book_id, client_full_name: b.client_full_name,
+      destination: b.destination, hotel: b.hotel || '', date_from: b.date_from, date_to: b.date_to,
+      has_review: !!b.has_review || !!pending[String(b.book_id)]
+    };
+  });
+}
+
+function bookingsOf_(user, fresh) {
+  return allBookings_(user, fresh).filter(function (b) { return String(b.rep_telegram_id) === user.id; });
 }
 
 /** В базе поле называется book_id; прежнее имя booking_id тоже понимаем. */
-function allBookings_(user) {
-  const all = prop_('BOOKINGS_URL') ? loadBookings_() : testBookings_(user);
+function allBookings_(user, fresh) {
+  const all = prop_('BOOKINGS_URL') ? loadBookings_(fresh) : testBookings_(user);
   all.forEach(function (b) { if (b.book_id === undefined) b.book_id = b.booking_id; });
   return all;
 }
 
-/** Список Юры, кэш 5 минут. Кэш Google хранит до 100 КБ в ячейке, поэтому сжимаем и режем. */
-function loadBookings_() {
+/** Список Юры, кэш 5 минут; fresh читает мимо кэша. Кэш Google хранит до 100 КБ в ячейке, поэтому сжимаем и режем. */
+function loadBookings_(fresh) {
   const cache = CacheService.getScriptCache();
-  const count = Number(cache.get('bookings_n') || 0);
+  const count = fresh ? 0 : Number(cache.get('bookings_n') || 0);
   if (count) {
     const keys = [];
     for (let i = 0; i < count; i++) keys.push('bookings_' + i);
@@ -177,6 +183,7 @@ function testBookings_(user) {
       date_from: day(from), date_to: day(to), rep_name: rep, rep_telegram_id: repId, has_review: has };
   };
   const me = user.name || 'Тестовый оператор';
+  if (split_(prop_('TEST_NEW_REPS')).indexOf(user.id) >= 0) return [];
   return [
     row(90001, 'Тестов Игорь Петрович', 'Хургада', 'Sunrise Resort', -12, -5, false, me, user.id),
     row(90002, 'Примерова Анна Сергеевна', 'Анталья', 'Rixos Premium', -6, 1, false, me, user.id),
@@ -397,6 +404,8 @@ function releaseRow_(row) {
     const known = allBookings_({ id: String(row.rep_telegram_id), name: String(row.rep_name) }).find(function (b) { return sameNumber_(b.book_id, row.book_id); });
     if (known) {
       const from = { client_full_name: known.client_full_name, destination: known.destination, hotel: known.hotel, dates: datesText_(known.date_from, known.date_to) };
+      // Новый оператор назвал себя сам. Теперь он есть в базе, берём имя оттуда.
+      if (String(known.rep_telegram_id) === String(row.rep_telegram_id) && known.rep_name) setCell_(id, 'rep_name', known.rep_name);
       Object.keys(from).forEach(function (c) { if (!row[c] && from[c]) setCell_(id, c, from[c]); });
     }
   } catch (err) { console.error(id + ': данные брони не дописаны: ' + err); }
@@ -560,8 +569,20 @@ function checkedRow_(req, user) {
 
 function getManual_(req, user) {
   const r = checkedRow_(req, user);
+  const open = isManual_(r);
+  // Брони автора отзыва, всегда свежие: проверяющий мог только что внести его Telegram ID в базу.
+  let bookings = [], bookingsError = '';
+  if (open) {
+    try {
+      bookings = publicBookings_(bookingsOf_({ id: String(r.rep_telegram_id), name: String(r.rep_name) }, true), pendingBookingIds_(readRows_()));
+    } catch (err) {
+      if (!err.code) console.error(err);
+      bookingsError = 'Список броней сейчас не загрузился. Проверьте снова или введите book_id вручную';
+    }
+  }
   return {
-    review_id: r.review_id, open: isManual_(r), book_id: String(r.book_id || ''), manual_number: String(r.manual_number), rep_name: String(r.rep_name),
+    bookings: bookings, bookings_error: bookingsError, rep_telegram_id: String(r.rep_telegram_id), rep_unknown: r.status === STATUS_UNKNOWN_REP,
+    review_id: r.review_id, open: open, book_id: String(r.book_id || ''), manual_number: String(r.manual_number), rep_name: String(r.rep_name),
     created_at: String(r.created_at), publish_consent: r.publish_consent === 'Да', text: String(r.text), files: split_(r.file_ids).length
   };
 }
@@ -652,7 +673,7 @@ function deliverManualOne_(key) {
     if (!state.messages.length) {
       state.messages.push(telegram_('sendMessage', {
         chat_id: state.to, parse_mode: 'HTML', text: manualCard_(row, state),
-        reply_markup: JSON.stringify({ inline_keyboard: [[{ text: 'Ввести book_id', url: need_('FORM_LINK') + '?startapp=' + row.review_id }]] })
+        reply_markup: JSON.stringify({ inline_keyboard: [[{ text: row.status === STATUS_UNKNOWN_BOOKING ? 'Указать бронь' : 'Выбрать бронь', url: need_('FORM_LINK') + '?startapp=' + row.review_id }]] })
       }).message_id);
       save();
     }
@@ -699,7 +720,10 @@ function manualCard_(row, state) {
     'Telegram ID: <code>' + id + '</code>',
     consentLine_(row),
     '<blockquote>' + html_(cardText_(row)) + '</blockquote>',
-    'В таблице: ' + row.review_id + '. Введите book_id, и отзыв уйдёт в группу и в базу, а это сообщение удалится у всех.'
+    row.status === STATUS_UNKNOWN_BOOKING
+      ? 'Нажмите кнопку и введите book_id.'
+      : '<b>Что сделать:</b>\n1. Внесите этот Telegram ID в базу.\n2. Нажмите кнопку: появятся брони этого человека. Если их нет, введите book_id вручную.',
+    'После этого отзыв ' + row.review_id + ' уйдёт в группу и в базу, а это сообщение удалится у всех.'
   ].join('\n');
 }
 
