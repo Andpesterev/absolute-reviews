@@ -269,7 +269,7 @@ test('новый оператор: ID внесли в базу, окно сра�
   const boss = w.initData({ id: 11 }), get = () => w.call({ action: 'getManual', initData: boss, review_id: 'R-1001' });
   let g = get(); assert.equal(g.rep_unknown, true); assert.equal(g.rep_telegram_id, '5123456789'); assert.equal(g.bookings.length, 0);
   items = [b(5, 5123456789, false), b(6, '5123456789', true), b(7, '8', false)];
-  g = get(); assert.deepEqual(g.bookings.map((x) => [x.book_id, x.has_review]), [[5, false], [6, true]]); assert.ok(!('rep_telegram_id' in g.bookings[0]));
+  g = get(); assert.deepEqual(g.bookings.map((x) => [x.book_id, x.has_review]), [['5', false], ['6', true]]); assert.ok(!('rep_telegram_id' in g.bookings[0]));
   up = false; g = get(); assert.equal(g.ok, true); assert.match(g.bookings_error, /не загрузился/); up = true;
   assert.equal(w.call({ action: 'setBookId', initData: boss, review_id: 'R-1001', book_id: 5 }).ok, true);
   const row = w.rows()[0]; assert.equal(row.book_id, 5); assert.equal(row.rep_name, 'Мария Иванова'); assert.equal(row.client_full_name, 'К5'); assert.equal(row.manual_number, '5');
@@ -290,4 +290,20 @@ test('checkBookings: формат виден, данные клиентов и �
   body = { error: 'x' }; assert.match(log(), /Поля ответа: error/);
   body = null; t = log(); assert.match(t, /Address unavailable/); assert.ok(!/ecret/.test(t));
   w.calls = []; w.call({ action: 'getMyBookings', initData: w.me }); assert.ok(!w.calls.some((c) => /ecret/.test(c.error || '')));
+});
+
+test('формат базы: всё текстом, has_review «0», даты со временем, номер PRL', () => {
+  const w = world(); w.props.BOOKINGS_URL = 'https://yura/b'; w.props.BOOKINGS_KEY = 'K'; w.props.NOTIFY_IDS = '11'; w.props.FORM_LINK = 'https://t.me/b/a';
+  const b = (booking_id, has_review) => ({ booking_id, booking_number: 'PRL-' + booking_id, client_full_name: 'К', destination: 'Phuket', hotel: 'H & R', date_from: '2026-12-05 00:00:00.000', date_to: '2026-12-18 00:00:00.000', rep_name: 'М', rep_telegram_id: '5123456789', has_review });
+  w.bookings = () => ({ getResponseCode: () => 200, getContentText: () => JSON.stringify({ items: [b('44721218', '0'), b('44721219', '1'), b('44721220', '0')] }) });
+  const r = w.call({ action: 'getMyBookings', initData: w.me });
+  assert.deepEqual(r.bookings.map((x) => [x.book_id, x.has_review, x.date_from]), [['44721218', false, '2026-12-05'], ['44721219', true, '2026-12-05'], ['44721220', false, '2026-12-05']]);
+  assert.equal(w.call(review(w, { book_id: '44721218' })).ok, true); assert.equal(w.rows()[0].dates, '5–18 дек');
+  assert.equal(w.call(review(w, { book_id: undefined, manual: { number: 'prl-44721220' }, client_request_id: 'req-prl00001' })).manual, false);
+  assert.equal(w.rows()[1].book_id, '44721220');
+  w.call(review(w, { book_id: undefined, manual: { number: 'OLD' }, client_request_id: 'req-prl00002' }));
+  const set = (book_id) => w.call({ action: 'setBookId', initData: w.initData({ id: 11 }), review_id: 'R-1003', book_id });
+  assert.equal(code(set('PRL-44721218')), 'review_exists');
+  w.sheet.splice(1, 1); assert.equal(set('PRL-44721218').book_id, '44721218');
+  w.calls = []; w.gs.checkBookings(); assert.ok(w.calls.some((c) => /совпадают с book_id: 3 из 3/.test(c.log || '')));
 });

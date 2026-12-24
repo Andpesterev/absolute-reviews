@@ -125,7 +125,7 @@ function getMyBookings_(req, user) {
 function publicBookings_(list, pending) {
   return list.map(function (b) {
     return {
-      book_id: b.book_id, client_full_name: b.client_full_name,
+      book_id: b.book_id, booking_number: b.booking_number || '', client_full_name: b.client_full_name,
       destination: b.destination, hotel: b.hotel || '', date_from: b.date_from, date_to: b.date_to,
       has_review: !!b.has_review || !!pending[String(b.book_id)]
     };
@@ -136,11 +136,8 @@ function bookingsOf_(user, fresh) {
   return allBookings_(user, fresh).filter(function (b) { return String(b.rep_telegram_id) === user.id; });
 }
 
-/** В базе поле называется book_id; прежнее имя booking_id тоже понимаем. */
 function allBookings_(user, fresh) {
-  const all = prop_('BOOKINGS_URL') ? loadBookings_(fresh) : testBookings_(user);
-  all.forEach(function (b) { if (b.book_id === undefined) b.book_id = b.booking_id; });
-  return all;
+  return prop_('BOOKINGS_URL') ? loadBookings_(fresh) : testBookings_(user);
 }
 
 /** Список Юры, кэш 5 минут; fresh читает мимо кэша. Кэш Google хранит до 100 КБ в ячейке, поэтому сжимаем и режем. */
@@ -173,14 +170,25 @@ function loadBookings_(fresh) {
 }
 
 /** Метод Юры ждёт ключ в адресе: …/bookings4telegram.pl?X-API-Key=ключ */
-function fetchBookings_() {
+function fetchBookings_(raw) {
   const url = need_('BOOKINGS_URL').trim();
   const res = UrlFetchApp.fetch(url + (url.indexOf('?') < 0 ? '?' : '&') + 'X-API-Key=' + encodeURIComponent(need_('BOOKINGS_KEY').trim()), { muteHttpExceptions: true });
   if (res.getResponseCode() !== 200) throw new Error('HTTP ' + res.getResponseCode());
   const body = JSON.parse(res.getContentText('UTF-8'));
   const items = Array.isArray(body) ? body : body && body.items;
   if (!Array.isArray(items)) throw new Error('В ответе нет списка items. Поля ответа: ' + Object.keys(body || {}).join(', '));
-  return items;
+  return raw ? items : items.map(normalBooking_);
+}
+
+/** База отдаёт всё текстом: has_review «0» или «1», даты вместе со временем. Приводим к одному виду. */
+function normalBooking_(b) {
+  const text = function (v) { return v === null || v === undefined ? '' : String(v).trim(); };
+  return {
+    book_id: text(b.book_id === undefined ? b.booking_id : b.book_id), booking_number: text(b.booking_number),
+    client_full_name: text(b.client_full_name), destination: text(b.destination), hotel: text(b.hotel),
+    date_from: text(b.date_from).slice(0, 10), date_to: text(b.date_to).slice(0, 10),
+    rep_name: text(b.rep_name), rep_telegram_id: text(b.rep_telegram_id), has_review: /^(1|true|yes|y)$/i.test(text(b.has_review))
+  };
 }
 
 /** Google пишет в ошибку полный адрес запроса: ключу в журнале не место. */
@@ -292,7 +300,7 @@ function saveReview_(req, user) {
 
     const mine = bookingsOf_(user);
     let booking = manual
-      ? mine.find(function (b) { return sameNumber_(b.book_id, manual.number); })   // бронь всё-таки есть в списке
+      ? mine.find(function (b) { return isBooking_(b, manual.number); })   // бронь всё-таки есть в списке
       : mine.find(function (b) { return String(b.book_id) === String(req.book_id); });
     let status = 'new';
     if (!booking && manual) {
@@ -357,6 +365,8 @@ function isManual_(row) { return !hasBookingId_(row) || row.status === STATUS_UN
 function hasBookingId_(row) { return String(row.book_id || '').trim() !== ''; }
 /** Без book_id отзыв не уходит ни в группу, ни Юре, какой бы ни был статус. */
 function isReady_(row) { return !!row.review_id && row.status === 'new' && hasBookingId_(row); }
+/** Люди пишут и book_id, и номер вида PRL-44721218. */
+function isBooking_(b, number) { return sameNumber_(b.book_id, number) || (!!b.booking_number && sameNumber_(b.booking_number, number)); }
 function sameNumber_(a, b) {
   const norm = function (v) { return String(v).toLowerCase().replace(/[\s#№]/g, ''); };
   return norm(a) === norm(b);
@@ -605,13 +615,17 @@ function getManual_(req, user) {
 
 /** Кнопка в личной карточке: сохраняет book_id и убирает карточку у всех получателей. */
 function setBookId_(req, user) {
-  const value = String(req.book_id || '').trim().replace(/^[#№]\s*/, '');
+  let value = String(req.book_id || '').trim().replace(/^[#№]\s*/, '');
   if (!/^[\w-]{1,40}$/.test(value)) throw fail_('validation_error', 'В book_id могут быть только цифры, латинские буквы и дефис');
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(30000)) throw fail_('busy', 'Сервер занят, нажмите ещё раз');
   try {
     const row = checkedRow_(req, user);
     if (!isManual_(row)) return { already: true, book_id: String(row.book_id) };
+    try {   // ввели номер вида PRL-44721218: берём book_id этой брони
+      const known = allBookings_({ id: String(row.rep_telegram_id), name: '' }).find(function (b) { return isBooking_(b, value); });
+      if (known) value = String(known.book_id);
+    } catch (err) { console.error('Номер не сверен со списком: ' + hideKey_(err)); }
     const twin = readRows_().find(function (r) { return r.status === 'new' && sameNumber_(r.book_id, value); });
     if (twin) throw fail_('review_exists', 'По этой брони уже есть отзыв ' + twin.review_id);
     row.book_id = /^[1-9]\d{0,14}$/.test(value) ? Number(value) : value;
@@ -954,7 +968,7 @@ function findGroup() {
 /** Проверяет метод Юры: сколько броней пришло и как выглядят поля. Буквы и цифры скрыты, чтобы данные клиентов не попали в журнал. */
 function checkBookings() {
   let items;
-  try { items = fetchBookings_(); } catch (err) { console.log('Не получилось: ' + hideKey_(err)); return; }
+  try { items = fetchBookings_(true); } catch (err) { console.log('Не получилось: ' + hideKey_(err)); return; }
   console.log('Броней: ' + items.length);
   if (!items.length) return;
   const mask = function (v) { return typeof v === 'string' ? '"' + v.slice(0, 40).replace(/[A-Za-zА-Яа-яЁё]/g, 'x').replace(/\d/g, '9') + '"' : v === null || typeof v === 'boolean' ? String(v) : typeof v; };
@@ -964,7 +978,13 @@ function checkBookings() {
   const need = ['client_full_name', 'destination', 'date_from', 'date_to', 'rep_name', 'rep_telegram_id', 'has_review'].filter(function (k) { return !names[k]; });
   if (!names.book_id && !names.booking_id) need.unshift('book_id');
   console.log(need.length ? 'Не хватает полей: ' + need.join(', ') : 'Все нужные поля есть');
-  console.log('С Telegram ID репа: ' + items.filter(function (b) { return /^[1-9]\d{4,}$/.test(String(b.rep_telegram_id || '').trim()); }).length);
+  const all = items.map(normalBooking_);
+  const count = function (f) { return all.filter(f).length; };
+  const days = all.map(function (b) { return b.date_from; }).concat(all.map(function (b) { return b.date_to; })).sort();
+  console.log('С Telegram ID репа: ' + count(function (b) { return /^[1-9]\d{4,}$/.test(b.rep_telegram_id); }) + ', разных репов: ' + new Set(all.map(function (b) { return b.rep_telegram_id; })).size);
+  console.log('Отзыв уже есть: ' + count(function (b) { return b.has_review; }) + '. Даты: с ' + days[0] + ' по ' + days[days.length - 1]);
+  console.log('Цифры booking_number совпадают с book_id: ' + count(function (b) { return b.booking_number.replace(/\D/g, '') === b.book_id; }) + ' из ' + all.length + '. Повторов book_id: ' + (all.length - new Set(all.map(function (b) { return b.book_id; })).size));
+  split_(prop_('NOTIFY_IDS')).forEach(function (id) { console.log('Броней у проверяющего ' + id + ': ' + count(function (b) { return b.rep_telegram_id === id; })); });
 }
 
 /** Показывает Telegram ID тех, кто нажал Start в личном чате с ботом. Нужные впишите в NOTIFY_IDS через запятую. */

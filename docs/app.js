@@ -118,7 +118,7 @@
     }
     const norm = (s) => s.toLowerCase().replace(/ё/g, 'е');
     const q = norm($('q').value.trim());
-    const found = bookings.filter((b) => norm(b.book_id + ' ' + b.client_full_name).includes(q));
+    const found = bookings.filter((b) => norm(b.book_id + ' ' + (b.booking_number || '') + ' ' + b.client_full_name).includes(q));
     $('list').replaceChildren(...found.map((b) => bookingItem(b, () => { sel = b; touched(); renderBooking(); $('change').focus({ preventScroll: true }); })));
     if (!found.length) $('list').append(el('p', 'hint', 'Ничего не найдено. Проверьте номер брони.'));
   }
