@@ -326,3 +326,31 @@ test('ссылка на отзыв в базе: подставляет номе�
   for (const bad of ['', 'base.example/{book_id}', 'https://base.example/book']) assert.ok(!/базе/.test(send(bad).text));
   w.props.REVIEW_PAGE_URL = 'https://base.example/{book_id}'; w.tg = []; w.gs.testNotify(); assert.match(w.tg[0].text, /R-1001:[^]*example\/90001$/);
 });
+
+test('незнакомый ID: открыл форму или вступил в группу, сообщение одно', () => {
+  const w = world(); w.props.NOTIFY_IDS = '11, 22'; w.props.BOOKINGS_URL = 'https://yura/bookings'; w.props.BOOKINGS_KEY = 'K';
+  let up = true;
+  const items = [{ book_id: 1, booking_number: '1', client_full_name: 'К', destination: 'Х', hotel: '', date_from: '2026-12-12', date_to: '2026-12-19', rep_name: 'М', rep_telegram_id: '5123456789', has_review: '0' }];
+  w.bookings = () => ({ getResponseCode: () => up ? 200 : 500, getContentText: () => JSON.stringify({ items }) });
+  const open = (u) => w.call({ action: 'getMyBookings', initData: w.initData(u) });
+  const texts = () => w.tg.filter((t) => t.method === 'sendMessage');
+
+  assert.ok(open(ME).ok); assert.ok(open({ id: 11, first_name: 'Лиля' }).ok); assert.equal(texts().length, 0);   // свой реп и получатель
+  const stranger = { id: 77, first_name: '<Иван>', username: 'ivan_x' };
+  assert.ok(open(stranger).ok); open(stranger); w.gs.checkGroup();
+  assert.deepEqual(texts().map((t) => t.chat_id), ['11', '22']);
+  assert.match(texts()[0].text, /&lt;Иван&gt;[^]*@ivan_x[^]*<code>77<\/code>[^]*открытие формы/); assert.equal(texts()[0].parse_mode, 'HTML');
+  assert.equal(w.tg.filter((t) => t.method === 'forwardMessage').length, 0);
+
+  const join = (update_id, chat, ...who) => ({ update_id, message: { message_id: update_id, chat: { id: chat, type: 'group' }, new_chat_members: who } });
+  w.tg = []; w.cache = {}; up = false;                                 // база не отвечает: не теряем и не врём
+  w.updates = [join(1, -100, stranger, ME, { id: 88, first_name: 'Пётр' }, { id: 99, is_bot: true, first_name: 'бот' }), join(2, -555, { id: 89, first_name: 'Чужая группа' })];
+  w.gs.checkGroup(); assert.equal(texts().length, 0);
+  up = true; w.gs.checkGroup(); w.gs.checkGroup();
+  assert.equal(texts().length, 2); assert.match(texts()[0].text, /Пётр[^]*<code>88<\/code>[^]*вступление в группу/);
+  open({ id: 88, first_name: 'Пётр' }); assert.equal(texts().length, 2);
+
+  w.tg = []; w.tgFail = () => [500, 'down']; assert.ok(open({ id: 90, first_name: 'А' }).ok); w.tgFail = null; w.gs.checkGroup(); assert.equal(texts().length, 2);
+  w.tg = []; for (let i = 0; i < 30; i++) assert.ok(open({ id: 1000 + i, first_name: 'Спам' }).ok);
+  assert.equal(texts().length, 17 * 2);                                // 20 в день, трое уже были
+});

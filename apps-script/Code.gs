@@ -5,7 +5,7 @@
  *   BOT_TOKEN      токен бота из BotFather (обязательно)
  *   GROUP_CHAT_ID  ID группы; заполнит функция findGroup
  *   FORM_LINK      ссылка вида https://t.me/<бот>/<app>
- *   NOTIFY_IDS     Telegram ID через запятую: кому бот пишет лично о тяжёлых файлах и отзывах, заполненных вручную; подскажет findPeople
+ *   NOTIFY_IDS     Telegram ID через запятую: кому бот пишет лично о тяжёлых файлах, отзывах, заполненных вручную, и незнакомых людях; подскажет findPeople
  *   REVIEW_PAGE_URL  адрес страницы отзыва в базе с {book_id} или {review_id} на месте номера; пусто — сообщения о тяжёлых файлах без ссылки
  *   BOOKINGS_URL   адрес метода Юры без ключа; пока пусто, работает вымышленный список броней
  *   BOOKINGS_KEY   ключ API Юры
@@ -28,6 +28,7 @@ const TG_CARD_TEXT_MAX = 3000;          // лимит сообщения 4096 в
 const POST_TIME_BUDGET_MS = 4 * 60 * 1000;
 const POST_CLAIM_MS = 7 * 60 * 1000;    // дольше 6 минут скрипт не живёт
 const POST_MAX_ATTEMPTS = 12;
+const STRANGERS_PER_DAY = 20;           // форму может открыть любой со ссылкой: не заваливаем личные сообщения
 const NOTE_LIFETIME_MS = 3 * 86400000;  // сколько пытаемся доставить личное сообщение
 const MANUAL_MAX_OPEN = 30;             // неразобранных ручных отзывов от одного человека
 
@@ -113,6 +114,10 @@ function checkInitData_(initData) {
 
 function getMyBookings_(req, user) {
   const mine = bookingsOf_(user);
+  if (!mine.length) {
+    // Сообщение о незнакомце не должно мешать ему открыть форму.
+    try { if (reportStranger_(user, 'открытие формы')) deliverNotes_(); } catch (err) { console.error('О незнакомом ID не сообщили: ' + err); }
+  }
   const pending = pendingBookingIds_(readRows_());
   return {
     rep: { name: mine.length ? mine[0].rep_name : '' },   // пусто: человека нет в базе или у него нет свежих броней
@@ -762,6 +767,7 @@ function manualCard_(row, state) {
 /** Триггер раз в 5 минут: читает новые ответы боту и доставляет личные сообщения. */
 function checkGroup() {
   pullUpdates_();
+  checkJoined_();
   deliverNotes_();
 }
 
@@ -794,7 +800,54 @@ function handleUpdate_(u) {
     PropertiesService.getScriptProperties().setProperty('GROUP_CHAT_ID', String(m.migrate_to_chat_id));
     return;
   }
+  // Сверим с бронями после чтения сообщений: если база сейчас не отвечает, попробуем через 5 минут.
+  (m.new_chat_members || []).filter(function (p) { return !p.is_bot; }).forEach(function (p) {
+    PropertiesService.getScriptProperties().setProperty('joined_' + p.id, JSON.stringify(
+      { id: String(p.id), name: [p.first_name, p.last_name].filter(Boolean).join(' '), username: String(p.username || '') }));
+  });
   if (m.reply_to_message && (m.video || m.document || m.photo || m.animation || m.video_note)) receiveLarge_(m);
+}
+
+/** Кто вступил в группу, но среди броней не найден. Список тех, кто уже в группе, Telegram ботам не отдаёт. */
+function checkJoined_() {
+  const props = PropertiesService.getScriptProperties();
+  const all = props.getProperties();
+  Object.keys(all).filter(function (k) { return k.indexOf('joined_') === 0; }).forEach(function (key) {
+    try {
+      const person = JSON.parse(all[key]);
+      if (!bookingsOf_(person).length) reportStranger_(person, 'вступление в группу');
+      props.deleteProperty(key);
+    } catch (err) { console.error('Новый участник пока не сверен с бронями: ' + err); }
+  });
+}
+
+/** Ставит в очередь личное сообщение о человеке, которого нет среди броней. Об одном ID сообщает один раз. */
+function reportStranger_(person, how) {
+  const to = split_(prop_('NOTIFY_IDS'));
+  const told = function () { return split_(prop_('TOLD_STRANGERS')); };
+  if (!to.length || to.indexOf(person.id) >= 0 || told().indexOf(person.id) >= 0) return false;
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) throw new Error('сервер занят, сообщим в следующий раз');
+  try {
+    const list = told();
+    if (list.indexOf(person.id) >= 0) return false;
+    const props = PropertiesService.getScriptProperties();
+    const today = Utilities.formatDate(new Date(), tz_(), 'yyyy-MM-dd');
+    const saved = String(prop_('STRANGERS_TODAY') || '').split(' ');
+    const count = saved[0] === today ? Number(saved[1]) : 0;
+    if (count >= STRANGERS_PER_DAY) throw new Error('за день уже ' + count + ' сообщений, ID ' + person.id);
+    const text = '<b>Незнакомый Telegram ID</b>\nИмя в Telegram: ' + html_(person.name.slice(0, 130) || 'не указано') +
+      (person.username ? '\nНик: @' + html_(person.username) : '') + '\nID: <code>' + html_(person.id) + '</code>\nОткуда: ' + how +
+      '\n\nСреди свежих броней этого ID нет. Либо его не внесли в базу, либо у человека сейчас нет броней.';
+    to.forEach(function (id) {
+      props.setProperty('note_new' + person.id + '_' + id, JSON.stringify({ to: id, text: text, html: true, at: Date.now() }));
+    });
+    props.setProperty('TOLD_STRANGERS', list.concat(person.id).slice(-600).join(','));   // свойство вмещает 9 КБ
+    props.setProperty('STRANGERS_TODAY', today + ' ' + (count + 1));
+    return true;
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function receiveLarge_(m) {
@@ -844,11 +897,13 @@ function deliverNotes_() {
       try {
         if (!note.told) {
           // Без предпросмотра: иначе Telegram сам открывал бы страницу базы.
-          telegram_('sendMessage', { chat_id: note.to, text: note.text, link_preview_options: JSON.stringify({ is_disabled: true }) });
+          const message = { chat_id: note.to, text: note.text, link_preview_options: JSON.stringify({ is_disabled: true }) };
+          if (note.html) message.parse_mode = 'HTML';
+          telegram_('sendMessage', message);
           note.told = true;
           props.setProperty(key, JSON.stringify(note));
         }
-        try {
+        if (note.message) try {
           telegram_('forwardMessage', { chat_id: note.to, from_chat_id: note.chat, message_id: String(note.message) });
         } catch (err) {
           if (err.telegram !== 400) throw err;
