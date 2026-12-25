@@ -6,6 +6,7 @@
  *   GROUP_CHAT_ID  ID группы; заполнит функция findGroup
  *   FORM_LINK      ссылка вида https://t.me/<бот>/<app>
  *   NOTIFY_IDS     Telegram ID через запятую: кому бот пишет лично о тяжёлых файлах и отзывах, заполненных вручную; подскажет findPeople
+ *   REVIEW_PAGE_URL  адрес страницы отзыва в базе с {book_id} или {review_id} на месте номера; пусто — сообщения о тяжёлых файлах без ссылки
  *   BOOKINGS_URL   адрес метода Юры без ключа; пока пусто, работает вымышленный список броней
  *   BOOKINGS_KEY   ключ API Юры
  *   TEST_NEW_REPS  только для тестовых броней: Telegram ID через запятую, которых будто бы ещё нет в базе
@@ -809,7 +810,7 @@ function receiveLarge_(m) {
   const got = split_(row.large_files_messages);
   if (got.indexOf(String(m.message_id)) >= 0) return;
   const from = m.from ? [m.from.first_name, m.from.last_name].filter(Boolean).join(' ') : '';
-  const text = 'Файл к отзыву ' + row.review_id + '\nБронь: #' + row.book_id + '\nКлиент: ' + row.client_full_name + (from ? '\nПрислано: ' + from : '');
+  const text = 'Файл к отзыву ' + row.review_id + '\nБронь: #' + row.book_id + '\nКлиент: ' + row.client_full_name + (from ? '\nПрислано: ' + from : '') + pageLine_(row);
   split_(prop_('NOTIFY_IDS')).forEach(function (to) {
     PropertiesService.getScriptProperties().setProperty('note_' + m.message_id + '_' + to,
       JSON.stringify({ to: to, text: text, chat: String(m.chat.id), message: m.message_id, at: Date.now() }));
@@ -818,6 +819,17 @@ function receiveLarge_(m) {
   try {
     telegram_('setMessageReaction', { chat_id: m.chat.id, message_id: String(m.message_id), reaction: JSON.stringify([{ type: 'emoji', emoji: '👍' }]) });
   } catch (err) { console.log('Не удалось поставить 👍: ' + err); }
+}
+
+/** Строка со ссылкой на отзыв в базе. Без верного адреса в REVIEW_PAGE_URL пустая: видео важнее ссылки. */
+function pageLine_(row) {
+  const template = (prop_('REVIEW_PAGE_URL') || '').trim();
+  if (!template) return '';
+  if (!/^https?:\/\/\S+$/.test(template) || !/\{(book_id|review_id)\}/.test(template)) {
+    console.error('REVIEW_PAGE_URL должен начинаться с https:// и содержать {book_id} или {review_id}');
+    return '';
+  }
+  return '\n\nПрикрепить файл в базе: ' + template.replace(/\{(book_id|review_id)\}/g, function (_, name) { return encodeURIComponent(row[name]); });
 }
 
 /** Сообщение лежит в свойствах, пока не дойдёт: например, пока получатель не нажал Start. */
@@ -831,7 +843,8 @@ function deliverNotes_() {
       const note = JSON.parse(all[key]);
       try {
         if (!note.told) {
-          telegram_('sendMessage', { chat_id: note.to, text: note.text });
+          // Без предпросмотра: иначе Telegram сам открывал бы страницу базы.
+          telegram_('sendMessage', { chat_id: note.to, text: note.text, link_preview_options: JSON.stringify({ is_disabled: true }) });
           note.told = true;
           props.setProperty(key, JSON.stringify(note));
         }
@@ -997,9 +1010,12 @@ function findPeople() {
 function testNotify() {
   const ids = split_(prop_('NOTIFY_IDS'));
   if (!ids.length) console.log('Свойство NOTIFY_IDS пустое');
+  const last = readRows_().filter(function (r) { return r.review_id && hasBookingId_(r); }).pop();
+  const link = last ? pageLine_(last) : '';
   ids.forEach(function (id) {
     try {
-      telegram_('sendMessage', { chat_id: id, text: 'Проверка: сюда бот будет присылать отзывы, заполненные вручную, и тяжёлые файлы.' });
+      telegram_('sendMessage', { chat_id: id, text: 'Проверка: сюда бот будет присылать отзывы, заполненные вручную, и тяжёлые файлы.' + (link && '\n\nПример ссылки, отзыв ' + last.review_id + ':' + link),
+        link_preview_options: JSON.stringify({ is_disabled: true }) });
       console.log(id + ': дошло');
     } catch (err) { console.log(id + ': не дошло, человеку нужно нажать Start в чате с ботом. ' + err); }
   });

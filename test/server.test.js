@@ -154,7 +154,7 @@ test('тяжёлый файл: карточка просит ответ, бот 
   w.tgFail = (m, p) => String(p.chat_id) === '22' ? [403, "bot can't initiate conversation with a user"] : null;   // не нажат Start
   w.gs.checkGroup(); w.gs.checkGroup();
   assert.deepEqual(w.tg.map((t) => [t.method, String(t.chat_id)]), [['setMessageReaction', '-100'], ['sendMessage', '-100'], ['sendMessage', '11'], ['forwardMessage', '11']]);
-  assert.match(w.tg[1].text, /к какой брони/); assert.match(w.tg[2].text, /#90001/); assert.equal(w.tg[3].message_id, '501');
+  assert.match(w.tg[1].text, /к какой брони/); assert.match(w.tg[2].text, /#90001/); assert.ok(!/базе/.test(w.tg[2].text)); assert.equal(w.tg[3].message_id, '501');
   assert.equal(w.rows()[0].large_files_messages, '501');
   w.tgFail = null; w.tg = []; w.gs.checkGroup();                       // нажал Start: сообщение дошло
   assert.deepEqual(w.tg.map((t) => String(t.chat_id)), ['22', '22']);
@@ -308,4 +308,21 @@ test('формат базы: всё текстом, has_review «0», даты �
   w.call(review(w, { book_id: undefined, manual: { number: 'PH-111' }, client_request_id: 'req-prl00003' }));
   assert.equal(w.call({ action: 'setBookId', initData: w.initData({ id: 11 }), review_id: 'R-1004', book_id: 'ph-40000111' }).book_id, '40000111');
   w.calls = []; w.gs.checkBookings(); assert.ok(w.calls.some((c) => /совпадают с book_id: 3 из 3/.test(c.log || '')));
+});
+
+test('ссылка на отзыв в базе: подставляет номера, неверный адрес не мешает доставке', () => {
+  const w = world(); w.props.NOTIFY_IDS = '11';
+  w.call(review(w)); w.call({ action: 'postCard', initData: w.me, review_id: 'R-1001' });
+  const id = w.rows()[0].group_message_id; let n = 0;
+  const send = (url) => {
+    w.props.REVIEW_PAGE_URL = url; w.tg = []; n++;
+    w.updates = [{ update_id: n, message: { message_id: 500 + n, chat: { id: -100, type: 'group' }, video: {}, reply_to_message: { message_id: id } } }];
+    w.gs.checkGroup();
+    assert.equal(w.tg.at(-1).method, 'forwardMessage');
+    return w.tg.find((t) => t.method === 'sendMessage');
+  };
+  const m = send(' https://base.example/book/{book_id}?r={review_id} ');
+  assert.match(m.text, /https:\/\/base\.example\/book\/90001\?r=R-1001$/); assert.match(m.link_preview_options, /true/);
+  for (const bad of ['', 'base.example/{book_id}', 'https://base.example/book']) assert.ok(!/базе/.test(send(bad).text));
+  w.props.REVIEW_PAGE_URL = 'https://base.example/{book_id}'; w.tg = []; w.gs.testNotify(); assert.match(w.tg[0].text, /R-1001:[^]*example\/90001$/);
 });
