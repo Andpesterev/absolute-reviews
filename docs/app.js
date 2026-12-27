@@ -485,7 +485,8 @@
   $('again').onclick = reset;
   $('close').onclick = () => tg.close();
   $('close').hidden = !(tg && tg.initData);
-  $('demo').hidden = !demo;
+  $('demo').hidden = !demo && !window.TEST_FORM;
+  if (!demo && window.TEST_FORM) $('demo').textContent = 'Тестовая форма. Настоящие отзывы сюда не отправляйте';
 
   if (tg && tg.initData) {
     tg.ready();
