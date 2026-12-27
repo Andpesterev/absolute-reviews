@@ -22,6 +22,8 @@
 ## 2. Таблица и папка
 Создайте новую Google-таблицу и новую папку на Drive, например `Absolute Отзывы РАБОЧАЯ`. Доступ к таблице никому не давайте.
 
+Таблицу оставьте пустой: https://sheets.new. Вкладку `Reviews` и все колонки создаст функция `setup` в шаге 3. Пустая вкладка `Sheet1` не мешает.
+
 ## 3. Сервер
 1. https://script.google.com → **New project**, назовите `Absolute Reviews PROD`.
 2. Вставьте в `Code.gs` содержимое [apps-script/prod/Code.gs](apps-script/prod/Code.gs).
