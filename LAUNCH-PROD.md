@@ -6,7 +6,7 @@
 
 | | Тестовая | Рабочая |
 |---|---|---|
-| Бот | @testRM2026bot | новый |
+| Бот | @testRM2026bot | @AbsolutePortalbot (Absolute Hub) |
 | Группа | Test Absolute Review | группа репов |
 | Страница | https://andpesterev.github.io/absolute-reviews/ | https://andpesterev.github.io/absolute-reviews/prod/ |
 | Проект Apps Script, таблица, папка Drive | нынешние | новые |
@@ -34,16 +34,16 @@
 7. Пришлите этот адрес Claude. Это не секрет. Claude впишет его в рабочую страницу.
 
 ## 4. Кнопка
-1. @BotFather → `/newapp` → новый бот → картинка 640×360 → на вопрос о GIF ответьте `/empty` → адрес `https://andpesterev.github.io/absolute-reviews/prod/` → короткое имя `review`.
-2. Полученную ссылку `https://t.me/<бот>/review` впишите в свойство `FORM_LINK` рабочего проекта.
+1. @BotFather → `/newapp` → @AbsolutePortalbot → картинка 640×360 → на вопрос о GIF ответьте `/empty` → адрес `https://andpesterev.github.io/absolute-reviews/prod/` → короткое имя `review`.
+2. Полученную ссылку `https://t.me/AbsolutePortalbot/review` впишите в свойство `FORM_LINK` рабочего проекта.
 
 ## 5. Проверка до репов
 1. Функция `testNotify`: сообщение должно прийти вам и Лиле.
 2. Функция `checkBookings`: в журнале видно, что брони пришли.
-3. Откройте ссылку `https://t.me/<бот>/review`. Жёлтой полосы «Тестовая форма» быть не должно, брони должны загрузиться.
+3. Откройте ссылку `https://t.me/AbsolutePortalbot/review`. Жёлтой полосы «Тестовая форма» быть не должно, брони должны загрузиться.
 
 ## 6. Группа репов
-1. Добавьте нового бота в группу репов и напишите там `/start@имя_бота`.
+1. Добавьте нового бота в группу репов и напишите там `/start@AbsolutePortalbot`.
 2. Функция `findGroup`: она запомнит группу.
 3. Функция `sendFormButton`: в группе появится кнопка. Закрепите это сообщение.
 
