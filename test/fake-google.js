@@ -57,7 +57,7 @@ module.exports = function make() {
       getFolderById: (fid) => ({ getFiles: () => { const l = Object.values(w.files).filter((f) => f.parents[0] === fid && !f.trashed); return { hasNext: () => l.length > 0, next: () => { const f = l.shift(); return { getDateCreated: () => f.created, setTrashed: () => { f.trashed = true; } }; } }; } })
     },
     Drive: { Files: {
-      get: (id) => { const f = w.files[id]; if (!f) throw new Error('404'); return { id: f.id, name: f.name, mimeType: f.mimeType, parents: f.parents, appProperties: f.appProperties, trashed: !!f.trashed, size: String(f.data.length) }; },
+      get: (id) => { const f = w.files[id]; if (!f) throw new Error('API call to drive.files.get failed with error: File not found: ' + id); return { id: f.id, name: f.name, mimeType: f.mimeType, parents: f.parents, appProperties: f.appProperties, trashed: !!f.trashed, size: String(f.data.length) }; },
       update: (meta, id, _m, opt) => { const f = w.files[id]; Object.assign(f, meta); if (opt.addParents) f.parents = [opt.addParents]; }
     } },
     UrlFetchApp: { fetch(url, o) {

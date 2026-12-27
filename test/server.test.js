@@ -354,3 +354,11 @@ test('незнакомый ID: открыл форму или вступил в 
   w.tg = []; for (let i = 0; i < 30; i++) assert.ok(open({ id: 1000 + i, first_name: 'Спам' }).ok);
   assert.equal(texts().length, 17 * 2);                                // 20 в день, трое уже были
 });
+
+test('без сервиса Drive: понятная ошибка в журнале, а не «файл не найден»', () => {
+  const w = world(), f = upload(w, 1000, 'image/jpeg', 'a.jpg');
+  delete w.gs.Drive;
+  assert.equal(code(w.call(review(w, { media_ids: [f.media_id] }))), 'internal_error');
+  assert.ok(w.calls.some((c) => /Drive is not defined/.test(c.error)));
+  assert.throws(() => w.gs.setup(), /Не подключён сервис Drive/);
+});

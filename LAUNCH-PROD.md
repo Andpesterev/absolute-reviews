@@ -30,6 +30,7 @@
 1. https://script.google.com → **New project**, назовите `Absolute Reviews PROD`.
 2. Вставьте в `Code.gs` содержимое [apps-script/prod/Code.gs](apps-script/prod/Code.gs).
 3. **Project Settings** → включите **Show "appsscript.json" manifest file in editor** → вставьте в этот файл содержимое [apps-script/prod/appsscript.json](apps-script/prod/appsscript.json).
+   Этот файл не пропускайте. Проверка: в редакторе слева под **Services** должна появиться строка `Drive`. Без неё форма открывается, но отзыв с фото не сохраняется: «Один из файлов не найден».
 4. **Project Settings** → **Script Properties** → впишите 7 свойств из таблицы «Сейчас» [ниже](#какие-свойства-заполнять) → **Save script properties**.
 5. Выберите функцию `setup` → **Run** → разрешите доступ (**Advanced** → **Go to …**).
 6. **Deploy** → **New deployment** → **Web app** → **Execute as: Me**, **Who has access: Anyone** → скопируйте адрес с `/exec`.

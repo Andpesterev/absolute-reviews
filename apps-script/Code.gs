@@ -395,7 +395,11 @@ function checkMedia_(ids, user, rows) {
   const folders = [need_('TEMP_FOLDER_ID'), need_('MEDIA_FOLDER_ID')];
   return ids.map(function (id) {
     let f = null;
-    try { f = Drive.Files.get(String(id), { fields: 'id,name,mimeType,parents,appProperties,trashed' }); } catch (_) {}
+    try {
+      f = Drive.Files.get(String(id), { fields: 'id,name,mimeType,parents,appProperties,trashed' });
+    } catch (err) {
+      if (!/not found/i.test(String(err))) throw err;   // сбой Drive, а не пропавший файл: причина нужна в журнале
+    }
     const ok = f && !f.trashed && !used[f.id] && (f.appProperties || {}).tg_user === user.id &&
       (f.parents || []).some(function (p) { return folders.indexOf(p) >= 0; });
     if (!ok) throw fail_('media_not_found', 'Один из файлов не найден. Удалите его и добавьте снова');
@@ -985,6 +989,7 @@ function markImported_(req) {
 
 /** Шаг 1. Готовит таблицу, папки, ключ для Юры и расписание. Повторный запуск безопасен. */
 function setup() {
+  if (typeof Drive === 'undefined') throw new Error('Не подключён сервис Drive. Замените содержимое appsscript.json на файл из репозитория и запустите setup ещё раз');
   const props = PropertiesService.getScriptProperties();
   // SHEET_ID можно заполнить заранее ссылкой на свою таблицу, иначе создастся новая.
   const link = prop_('SHEET_ID');
